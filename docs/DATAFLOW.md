@@ -23,7 +23,7 @@ work-stealing scheduler. Four of them form the pipeline:
 | job | what it does | unit |
 |---|---|---|
 | `MATCH` | orchestrates matching for one state: spawns SCAN, or falls back to synchronous | (state, rule) |
-| `SCAN` | picks anchor candidates for the first pattern edge | (state, rule) |
+| `SCAN` | binds the first pattern edge to its candidates: in full matching the edges of one signature group of the state, in delta matching the produced edges | (state, rule, group) in full matching, (state, rule) in delta matching |
 | `EXPAND` | extends a partial match by one edge; emits a completed match | partial match |
 | `REWRITE` | applies a contiguous range of one state's matches | `ExpandChunk` |
 | `REDRIVE` | in a continuation (`evolve_more`, a session's `Step`), replays one quotient point that the previous step bound left standing (`quotient_redrive_point`) | (class, depth) |
@@ -59,7 +59,8 @@ rules + initial state + steps + options
   ┌── MATCH (state, rule) ──────────────────────────────────┐
   │     SCAN                                                │
   │       full  : anchor on rule.match_order[0], the        │
-  │               most-constrained pattern edge             │
+  │               most-constrained pattern edge, over the   │
+  │               state's edges of the signatures it allows │
   │       delta : for each PRODUCED edge, the (rule, lhs    │
   │               position) pairs its signature allows      │
   │     EXPAND  : extend one edge at a time                 │

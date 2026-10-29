@@ -1,12 +1,14 @@
-// find_delta_matches_indexed against find_delta_matches run over every rule: the same matches in
-// the same order, on rule tables of 1, 10, 776 and 8,362 rules whose edges take many repetition
-// patterns of arity 1 to 6, over a state whose edges take the same patterns.
+// The matchers over every rule (find_delta_matches_indexed, find_matches_indexed) against the
+// per-rule matchers (find_delta_matches, find_matches) run over every rule, on rule tables of 1,
+// 10, 776 and 8,362 rules whose edges take many repetition patterns of arity 1 to 6, over a state
+// whose edges take the same patterns.
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "hypergraph/ancestry.hpp"
@@ -63,6 +65,9 @@ struct Found {
     std::vector<VertexId> binding;
     bool operator==(const Found& o) const {
         return rule == o.rule && edges == o.edges && binding == o.binding;
+    }
+    bool operator<(const Found& o) const {
+        return std::tie(rule, edges, binding) < std::tie(o.rule, o.edges, o.binding);
     }
 };
 
@@ -122,7 +127,7 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
     for (const size_t n : kRuleCounts) {
         const std::vector<RewriteRule> rules = w.rules(n);
         LhsSignatureIndex index;
-        index.build(rules.data(), rules.size());
+        index.build(rules.data(), rules.size(), LhsSignatureIndex::Positions::All);
 
         size_t total = 0;
         for (int trial = 0; trial < 12; ++trial) {
@@ -145,5 +150,40 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
             total += per_rule.size();
         }
         if (n >= 10) EXPECT_GT(total, 0u) << n << " rules";
+    }
+}
+
+// Within a rule the indexed matcher seeds group by group, so the two are compared as sorted lists.
+TEST(LhsSignatureIndex, FullMatchesEqualThePerRuleScan) {
+    World w;
+    const SparseBitset& edges = w.hg->get_state(w.state).edges;
+    const AncestryCandidates cands{w.hg.get(), w.state, &edges};
+    auto get_edge = [&](EdgeId e) -> const Edge& { return w.hg->get_edge(e); };
+    auto get_sig = [&](EdgeId e) -> const EdgeSignature& { return w.hg->edge_signature(e); };
+
+    for (const size_t n : kRuleCounts) {
+        const std::vector<RewriteRule> rules = w.rules(n);
+        LhsSignatureIndex index;
+        index.build(rules.data(), rules.size(), LhsSignatureIndex::Positions::Seed);
+
+        std::vector<Found> per_rule, indexed;
+        for (size_t r = 0; r < n; ++r)
+            find_matches(rules[r], static_cast<uint16_t>(r), w.state, edges, cands, get_edge,
+                         get_sig, collector(per_rule, rules));
+        SignatureGroups groups;
+        std::vector<uint64_t> keys;
+        find_matches_indexed(index, rules.data(), w.state, edges, cands, get_edge, get_sig,
+                             collector(indexed, rules), groups, keys);
+        // The groups partition the state's edges, each group of one signature.
+        size_t grouped = 0;
+        for (uint32_t g = 0; g < groups.num_groups(); ++g)
+            for (uint32_t i = groups.group_begin(g); i < groups.group_end(g); ++i, ++grouped)
+                EXPECT_TRUE(get_sig(groups.edges()[i]) == groups.sig(g));
+        EXPECT_EQ(grouped, w.ids.size());
+        std::sort(per_rule.begin(), per_rule.end());
+        std::sort(indexed.begin(), indexed.end());
+        ASSERT_EQ(indexed.size(), per_rule.size()) << n << " rules";
+        EXPECT_TRUE(indexed == per_rule) << n << " rules";
+        if (n >= 10) EXPECT_GT(per_rule.size(), 0u) << n << " rules";
     }
 }

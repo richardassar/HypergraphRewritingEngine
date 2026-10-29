@@ -444,13 +444,19 @@ struct HeldMatches {
 struct ScanTaskData {
     StateId state{INVALID_ID};              // State to match in
     uint32_t step{0};                       // Evolution step
+    // Full matching: the state's edges the rule's seed signature accepts (seed_pairs), in the
+    // step's match storage.
+    const EdgeId* seeds{nullptr};
+    uint32_t num_seeds{0};
     EdgeId produced_edges[MAX_PATTERN_EDGES]{};  // Zero-initialized
     uint16_t rule_index{0};                 // Which rule to match
     uint8_t num_produced{0};
     // For delta matching (only find NEW matches involving produced edges)
     bool is_delta{false};                   // If true, only match involving produced_edges
 };
-static_assert(sizeof(ScanTaskData) == sizeof(StateId) + sizeof(uint32_t) + sizeof(EdgeId) * MAX_PATTERN_EDGES + 2 + 1 + 1,
+static_assert(sizeof(ScanTaskData) == sizeof(StateId) + sizeof(uint32_t) + sizeof(const EdgeId*) +
+                                          sizeof(uint32_t) + sizeof(EdgeId) * MAX_PATTERN_EDGES +
+                                          2 + 1 + 1,
               "ScanTaskData has padding; its job copy would read indeterminate bytes");
 
 // EXPAND task: Extend partial match by one edge
@@ -551,9 +557,11 @@ public:
     // (expand_undirected_rules). Matching runs over the first num_base_rules_.
     std::vector<RewriteRule> rules_;
     size_t num_base_rules_{0};
-    // rules_[0, num_base_rules_) by lhs signature, for delta matching. Built by
-    // configure_identity_and_quotient at the start of evolve().
+    // rules_[0, num_base_rules_) by lhs signature: every position for delta matching, the seed
+    // position for full matching. Built by configure_identity_and_quotient at the start of
+    // evolve().
     LhsSignatureIndex delta_index_;
+    LhsSignatureIndex seed_index_;
     bool undirected_{false};
     bool rules_expanded_{false};
     // order_rule_key of every table entry, for the held sets of "EventOrderingFunction".
