@@ -2648,26 +2648,27 @@ void ParallelEvolutionEngine::execute_match_task(
         // FULL MATCHING MODE (initial state or forwarding disabled)
         HG_STAT(stats_.mine().full_pattern_matches.bump(1));
 
-        SignatureGroups groups;
+        StateEdges edges;
         if (task_based_matching_) {
-            // One SCAN task per (rule, signature group) pair of seed_pairs, seeded with the
-            // group's edges. The seeds are copied to the step's match storage, which outlives
-            // the state's SCAN tasks (match_arena).
-            groups.build(s.edges, get_signature);
-            seed_pairs(seed_index_, groups, pairs);
+            // One SCAN task per rule with a seed (seed_pairs), seeded with its edges. The seeds
+            // are copied to the step's match storage, which outlives the state's SCAN tasks
+            // (match_arena).
+            seed_pairs(seed_index_, s.edges, get_edge, get_signature, edges, pairs);
             if (pairs.empty()) return;
-            EdgeId* seeds = match_arena(step).template allocate_array<EdgeId>(groups.edges().size());
-            std::copy(groups.edges().begin(), groups.edges().end(), seeds);
-            for (const uint64_t key : pairs) {
-                const uint32_t g = LhsSignatureIndex::key_slot(key);
+            EdgeId* seeds = match_arena(step).template allocate_array<EdgeId>(pairs.size());
+            for (size_t k = 0; k < pairs.size(); ++k)
+                seeds[k] = edges.edge(LhsSignatureIndex::key_slot(pairs[k]));
+            for (size_t b = 0, e = 0; b < pairs.size(); b = e) {
+                const uint16_t r = LhsSignatureIndex::key_rule(pairs[b]);
+                for (e = b + 1; e < pairs.size() && LhsSignatureIndex::key_rule(pairs[e]) == r; ++e) {}
                 ScanTaskData scan_data;
                 scan_data.state = state;
-                scan_data.rule_index = LhsSignatureIndex::key_rule(key);
+                scan_data.rule_index = r;
                 scan_data.step = step;
                 scan_data.is_delta = false;
                 scan_data.num_produced = 0;
-                scan_data.seeds = seeds + groups.group_begin(g);
-                scan_data.num_seeds = groups.group_end(g) - groups.group_begin(g);
+                scan_data.seeds = seeds + b;
+                scan_data.num_seeds = static_cast<uint32_t>(e - b);
                 submit_scan_task(scan_data);
             }
             return;
@@ -2677,7 +2678,7 @@ void ParallelEvolutionEngine::execute_match_task(
         DEBUG_LOG("SYNC_MATCH state=%u step=%u rules=%zu",
                   state, step, rules_.size());
         find_matches_indexed(seed_index_, rules_.data(), state, s.edges, cands, get_edge,
-                             get_signature, on_match, groups, pairs);
+                             get_signature, on_match, edges, pairs);
     }
 
     // Phase 2: Store all matches, then spawn all REWRITEs (BATCHED MODE ONLY)
@@ -2802,10 +2803,10 @@ void ParallelEvolutionEngine::execute_scan_task(const ScanTaskData& data) {
         const uint8_t first_pidx = rule.match_order[0];
         const PatternEdge& first_edge = rule.lhs[first_pidx];
 
-        // The candidates for the first edge are data.seeds, the state's edges its signature
-        // accepts. A directed pattern edge binds in orientation 0, an undirected two-vertex one
-        // in the orientations edge_orientation_mask admits: two instances of the walk, so the
-        // directed one tests nothing.
+        // The candidates for the first edge are data.seeds, the state edges seed_pairs lists
+        // for the rule. A directed pattern edge binds in orientation 0, an undirected two-vertex
+        // one in the orientations edge_orientation_mask admits: two instances of the walk, so
+        // the directed one tests nothing.
         const VariableBinding unbound;
         auto walk = [&](auto unordered_tag) {
           using Unordered = decltype(unordered_tag);

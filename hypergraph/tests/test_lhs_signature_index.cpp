@@ -1,7 +1,8 @@
 // The matchers over every rule (find_delta_matches_indexed, find_matches_indexed) against the
 // per-rule matchers (find_delta_matches, find_matches) run over every rule, on rule tables of 1,
 // 10, 776 and 8,362 rules whose edges take many repetition patterns of arity 1 to 6, over a state
-// whose edges take the same patterns.
+// whose edges take the same patterns; and the pairs the neighbour filter lists against the pairs
+// the signatures accept.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -115,6 +116,26 @@ auto collector(std::vector<Found>& out, const std::vector<RewriteRule>& rules) {
 
 constexpr size_t kRuleCounts[] = {1, 10, 776, 8362};
 
+// By brute force, the sorted pair keys (rule, slot, position) whose lhs signature accepts
+// edges[slot], for the edges in the state: every lhs position, or each rule's seed position.
+template<typename SigOf>
+std::vector<uint64_t> accepted_pairs(const std::vector<RewriteRule>& rules,
+                                     const std::vector<EdgeId>& edges, const SparseBitset& state,
+                                     SigOf sig_of, bool seeds_only) {
+    std::vector<uint64_t> out;
+    for (uint32_t s = 0; s < edges.size(); ++s) {
+        if (!state.contains(edges[s])) continue;
+        for (size_t r = 0; r < rules.size(); ++r)
+            for (uint8_t k = 0; k < rules[r].num_lhs_edges; ++k) {
+                if (seeds_only && k != rules[r].match_order[0]) continue;
+                if (signature_compatible(sig_of(edges[s]), rules[r].lhs_sig[k]))
+                    out.push_back(LhsSignatureIndex::pair_key(static_cast<uint16_t>(r), s, k));
+            }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 }  // namespace
 
 TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
@@ -149,10 +170,7 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
             EXPECT_TRUE(indexed == per_rule) << n << " rules, trial " << trial;
             total += per_rule.size();
             // The neighbour filter lists a subset of the pairs the signatures accept.
-            std::vector<uint64_t> all;
-            for (uint8_t p = 0; p < produced.size(); ++p)
-                if (edges.contains(produced[p])) index.append_pairs(get_sig(produced[p]), p, all);
-            std::sort(all.begin(), all.end());
+            const std::vector<uint64_t> all = accepted_pairs(rules, produced, edges, get_sig, false);
             EXPECT_TRUE(std::includes(all.begin(), all.end(), keys.begin(), keys.end()));
             listed += keys.size();
             accepted += all.size();
@@ -162,7 +180,8 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
     }
 }
 
-// Within a rule the indexed matcher seeds group by group, so the two are compared as sorted lists.
+// The indexed matcher seeds a rule in the state's edge order, the per-rule matcher in its own
+// candidate order, so the two are compared as sorted lists.
 TEST(LhsSignatureIndex, FullMatchesEqualThePerRuleScan) {
     World w;
     const SparseBitset& edges = w.hg->get_state(w.state).edges;
@@ -179,20 +198,22 @@ TEST(LhsSignatureIndex, FullMatchesEqualThePerRuleScan) {
         for (size_t r = 0; r < n; ++r)
             find_matches(rules[r], static_cast<uint16_t>(r), w.state, edges, cands, get_edge,
                          get_sig, collector(per_rule, rules));
-        SignatureGroups groups;
+        StateEdges state_edges;
         std::vector<uint64_t> keys;
         find_matches_indexed(index, rules.data(), w.state, edges, cands, get_edge, get_sig,
-                             collector(indexed, rules), groups, keys);
-        // The groups partition the state's edges, each group of one signature.
-        size_t grouped = 0;
-        for (uint32_t g = 0; g < groups.num_groups(); ++g)
-            for (uint32_t i = groups.group_begin(g); i < groups.group_end(g); ++i, ++grouped)
-                EXPECT_TRUE(get_sig(groups.edges()[i]) == groups.sig(g));
-        EXPECT_EQ(grouped, w.ids.size());
+                             collector(indexed, rules), state_edges, keys);
         std::sort(per_rule.begin(), per_rule.end());
         std::sort(indexed.begin(), indexed.end());
         ASSERT_EQ(indexed.size(), per_rule.size()) << n << " rules";
         EXPECT_TRUE(indexed == per_rule) << n << " rules";
         if (n >= 10) EXPECT_GT(per_rule.size(), 0u) << n << " rules";
+        // The seeds are a subset of the (rule, state edge) pairs the seed signatures accept, the
+        // slot being the edge's place in the state's order, and fewer.
+        ASSERT_EQ(state_edges.size(), w.ids.size());
+        std::vector<EdgeId> in_order;
+        for (uint32_t s = 0; s < state_edges.size(); ++s) in_order.push_back(state_edges.edge(s));
+        const std::vector<uint64_t> all = accepted_pairs(rules, in_order, edges, get_sig, true);
+        EXPECT_TRUE(std::includes(all.begin(), all.end(), keys.begin(), keys.end()));
+        if (n >= 776) EXPECT_LT(keys.size(), all.size()) << n << " rules";
     }
 }
