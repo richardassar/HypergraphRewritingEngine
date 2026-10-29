@@ -595,6 +595,14 @@ void find_delta_matches(
 //
 // Built over every lhs position it serves delta matching (an edge a rewrite produced can sit at
 // any position); built over each rule's seed position (match_order[0]) it serves full matching.
+//
+// NEIGHBOUR FILTER (Positions::All). A pair (rule r, position k) of a directed rule with a second
+// lhs edge q sharing a variable x with k is filed under a feature (sig k, i, sig q, j): x sits at
+// position i of k and position j of q. A match that places data edge e at k places a state edge
+// e' at q with e'[j] == e[i], and the signatures of e and e' are accepted by those of k and q, so
+// append_pairs lists the pair only when such an e' is at vertex e[i]. q is the edge sharing a
+// variable with k whose signature has the fewest lhs positions in the table, the lowest index on
+// a tie. Pairs of an undirected rule or of a one-edge rule are listed by signature alone.
 class LhsSignatureIndex {
 public:
     enum class Positions { All, Seed };
@@ -612,81 +620,222 @@ public:
     void build(const RewriteRule* rules, size_t num_rules, Positions positions) {
         num_rules_ = num_rules;
         sigs_.clear();
-        sig_begin_.clear();
-        pairs_.clear();
-        struct Entry { EdgeSignature sig; uint32_t pair; };
-        std::vector<Entry> all;
-        for (size_t r = 0; r < num_rules; ++r) {
-            const RewriteRule& rule = rules[r];
-            if (rule.num_lhs_edges == 0) continue;
-            if (positions == Positions::Seed) {
-                const uint8_t pos = rule.match_order[0];
-                all.push_back({rule.lhs_sig[pos], static_cast<uint32_t>((r << 8) | pos)});
-                continue;
+        plain_begin_.clear();
+        plain_pairs_.clear();
+        feature_keys_.clear();
+        feature_begin_.clear();
+        feature_pairs_.clear();
+        position_mask_.clear();
+
+        // The distinct signatures of every lhs position, by (arity, pattern), and the number of
+        // positions holding each.
+        struct Use { EdgeSignature sig; uint32_t count; };
+        std::vector<Use> uses;
+        for (size_t r = 0; r < num_rules; ++r)
+            for (uint8_t p = 0; p < rules[r].num_lhs_edges; ++p)
+                uses.push_back({rules[r].lhs_sig[p], 1u});
+        std::sort(uses.begin(), uses.end(), [](const Use& a, const Use& b) { return less(a.sig, b.sig); });
+        std::vector<uint32_t> count;
+        for (size_t i = 0; i < uses.size(); ++i) {
+            if (i == 0 || uses[i].sig != uses[i - 1].sig) {
+                sigs_.push_back(uses[i].sig);
+                count.push_back(0u);
             }
-            for (uint8_t pos = 0; pos < rule.num_lhs_edges; ++pos)
-                all.push_back({rule.lhs_sig[pos], static_cast<uint32_t>((r << 8) | pos)});
+            ++count.back();
         }
-        // By (arity, pattern), then by (rule, position): each signature's pairs are one ascending
-        // run, and the signatures of one arity are adjacent.
-        std::stable_sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) {
-            if (a.sig.arity != b.sig.arity) return a.sig.arity < b.sig.arity;
-            return std::memcmp(a.sig.pattern, b.sig.pattern, a.sig.arity) < 0;
-        });
-        for (size_t i = 0; i < all.size(); ++i) {
-            if (i == 0 || all[i].sig != all[i - 1].sig) {
-                sigs_.push_back(all[i].sig);
-                sig_begin_.push_back(static_cast<uint32_t>(pairs_.size()));
-            }
-            pairs_.push_back(all[i].pair);
-        }
-        sig_begin_.push_back(static_cast<uint32_t>(pairs_.size()));
         uint32_t s = 0;
         for (uint32_t a = 0; a <= MAX_ARITY + 1u; ++a) {
             while (s < sigs_.size() && sigs_[s].arity < a) ++s;
             arity_begin_[a] = s;
         }
+        position_mask_.assign(sigs_.size(), 0u);
+
+        struct Plain { uint32_t sig; uint32_t pair; };
+        struct Feature { uint64_t key; uint32_t pair; };
+        std::vector<Plain> plain;
+        std::vector<Feature> features;
+        for (size_t r = 0; r < num_rules; ++r) {
+            const RewriteRule& rule = rules[r];
+            for (uint8_t k = 0; k < rule.num_lhs_edges; ++k) {
+                if (positions == Positions::Seed && k != rule.match_order[0]) continue;
+                const uint32_t pair = static_cast<uint32_t>((r << 8) | k);
+                const uint32_t sk = id_of(rule.lhs_sig[k]);
+                // The neighbour: the edge sharing a variable with k whose signature is rarest.
+                uint8_t best_q = 0, best_i = 0, best_j = 0;
+                uint32_t best_count = UINT32_MAX;
+                if (positions == Positions::All && !rule.und.undirected) {
+                    for (uint8_t q = 0; q < rule.num_lhs_edges; ++q) {
+                        if (q == k) continue;
+                        uint8_t i = 0, j = 0;
+                        if (!shared_position(rule.lhs[k], rule.lhs[q], i, j)) continue;
+                        const uint32_t c = count[id_of(rule.lhs_sig[q])];
+                        if (c < best_count) { best_count = c; best_q = q; best_i = i; best_j = j; }
+                    }
+                }
+                if (best_count == UINT32_MAX) {
+                    plain.push_back({sk, pair});
+                    continue;
+                }
+                features.push_back({feature_key(sk, best_i, id_of(rule.lhs_sig[best_q]), best_j), pair});
+                position_mask_[sk] |= 1u << best_i;
+            }
+        }
+        // Plain pairs by signature, each run ascending; features by key, each run ascending.
+        std::sort(plain.begin(), plain.end(), [](const Plain& a, const Plain& b) {
+            return a.sig != b.sig ? a.sig < b.sig : a.pair < b.pair;
+        });
+        plain_begin_.assign(sigs_.size() + 1, 0u);
+        for (const Plain& p : plain) ++plain_begin_[p.sig + 1];
+        for (size_t i = 0; i < sigs_.size(); ++i) plain_begin_[i + 1] += plain_begin_[i];
+        for (const Plain& p : plain) plain_pairs_.push_back(p.pair);
+        std::sort(features.begin(), features.end(), [](const Feature& a, const Feature& b) {
+            return a.key != b.key ? a.key < b.key : a.pair < b.pair;
+        });
+        for (size_t i = 0; i < features.size(); ++i) {
+            if (i == 0 || features[i].key != features[i - 1].key) {
+                feature_keys_.push_back(features[i].key);
+                feature_begin_.push_back(static_cast<uint32_t>(feature_pairs_.size()));
+            }
+            feature_pairs_.push_back(features[i].pair);
+        }
+        feature_begin_.push_back(static_cast<uint32_t>(feature_pairs_.size()));
     }
 
     size_t num_rules() const { return num_rules_; }
 
-    // Appends pair_key(rule, slot, pos) for every pair whose lhs signature accepts data_sig.
+    // Appends pair_key(rule, slot, pos) for every pair whose lhs signature accepts data_sig, with
+    // no neighbour filter.
     template<typename KeyVec>
     void append_pairs(const EdgeSignature& data_sig, uint32_t slot, KeyVec& keys) const {
-        if (data_sig.arity > MAX_ARITY) return;
-        for (uint32_t s = arity_begin_[data_sig.arity]; s < arity_begin_[data_sig.arity + 1u]; ++s) {
-            if (!signature_compatible(data_sig, sigs_[s])) continue;
-            for (uint32_t i = sig_begin_[s]; i < sig_begin_[s + 1]; ++i)
-                keys.push_back(pair_key(static_cast<uint16_t>(pairs_[i] >> 8), slot,
-                                        static_cast<uint8_t>(pairs_[i])));
+        for_each_accepting(data_sig, [&](uint32_t s) {
+            append_plain(s, slot, keys);
+            if (position_mask_[s] != 0) append_features_of(s, slot, keys);
+        });
+    }
+
+    // Appends pair_key(rule, slot, pos) for the pairs whose lhs signature accepts edge `self`
+    // (vertices `verts`, signature data_sig) and whose neighbour feature some state edge at its
+    // vertices meets. edges_at(v, f) calls f(edge id, const Edge&) for every state edge holding v;
+    // sig_of(id) is that edge's signature. A pair can be appended more than once.
+    template<typename KeyVec, typename EdgesAt, typename SigOf>
+    void append_pairs(EdgeId self, const VertexId* verts, const EdgeSignature& data_sig,
+                      uint32_t slot, EdgesAt&& edges_at, SigOf&& sig_of, KeyVec& keys) const {
+        uint32_t accepted[kMaxAccepted];
+        uint32_t num_accepted = 0;
+        uint32_t positions = 0;
+        for_each_accepting(data_sig, [&](uint32_t s) {
+            append_plain(s, slot, keys);
+            if (position_mask_[s] == 0) return;
+            positions |= position_mask_[s];
+            if (num_accepted < kMaxAccepted) accepted[num_accepted++] = s;
+            else append_features_of(s, slot, keys);
+        });
+        for (uint8_t i = 0; i < data_sig.arity && positions != 0; ++i) {
+            if (!((positions >> i) & 1u)) continue;
+            const VertexId v = verts[i];
+            edges_at(v, [&](EdgeId e, const auto& edge) {
+                if (e == self) return;
+                const EdgeSignature& sig = sig_of(e);
+                for (uint8_t j = 0; j < edge.arity; ++j) {
+                    if (edge.vertices[j] != v) continue;
+                    for_each_accepting(sig, [&](uint32_t b) {
+                        for (uint32_t n = 0; n < num_accepted; ++n) {
+                            if (!((position_mask_[accepted[n]] >> i) & 1u)) continue;
+                            append_feature(feature_key(accepted[n], i, b, j), slot, keys);
+                        }
+                    });
+                }
+            });
         }
     }
 
 private:
+    static constexpr uint32_t kMaxAccepted = 64;
+
+    static bool less(const EdgeSignature& a, const EdgeSignature& b) {
+        if (a.arity != b.arity) return a.arity < b.arity;
+        return std::memcmp(a.pattern, b.pattern, a.arity) < 0;
+    }
+    uint32_t id_of(const EdgeSignature& sig) const {
+        return static_cast<uint32_t>(
+            std::lower_bound(sigs_.begin(), sigs_.end(), sig, less) - sigs_.begin());
+    }
+    static uint64_t feature_key(uint32_t sk, uint8_t i, uint32_t sq, uint8_t j) {
+        return (uint64_t{sk} << 40) | (uint64_t{sq} << 16) | (uint64_t{i} << 8) | j;
+    }
+    // The first position i of k and j of q holding one variable, scanning k's positions in order.
+    static bool shared_position(const PatternEdge& k, const PatternEdge& q, uint8_t& i, uint8_t& j) {
+        for (i = 0; i < k.arity; ++i)
+            for (j = 0; j < q.arity; ++j)
+                if (k.vars[i] == q.vars[j]) return true;
+        return false;
+    }
+    template<typename F>
+    void for_each_accepting(const EdgeSignature& data_sig, F&& f) const {
+        if (data_sig.arity > MAX_ARITY) return;
+        for (uint32_t s = arity_begin_[data_sig.arity]; s < arity_begin_[data_sig.arity + 1u]; ++s)
+            if (signature_compatible(data_sig, sigs_[s])) f(s);
+    }
+    template<typename KeyVec>
+    void push(uint32_t pair, uint32_t slot, KeyVec& keys) const {
+        keys.push_back(pair_key(static_cast<uint16_t>(pair >> 8), slot, static_cast<uint8_t>(pair)));
+    }
+    template<typename KeyVec>
+    void append_plain(uint32_t s, uint32_t slot, KeyVec& keys) const {
+        for (uint32_t i = plain_begin_[s]; i < plain_begin_[s + 1]; ++i) push(plain_pairs_[i], slot, keys);
+    }
+    template<typename KeyVec>
+    void append_feature(uint64_t key, uint32_t slot, KeyVec& keys) const {
+        const auto it = std::lower_bound(feature_keys_.begin(), feature_keys_.end(), key);
+        if (it == feature_keys_.end() || *it != key) return;
+        const size_t f = static_cast<size_t>(it - feature_keys_.begin());
+        for (uint32_t i = feature_begin_[f]; i < feature_begin_[f + 1]; ++i)
+            push(feature_pairs_[i], slot, keys);
+    }
+    // Every filtered pair of signature s, unfiltered: the features of s are a run of keys.
+    template<typename KeyVec>
+    void append_features_of(uint32_t s, uint32_t slot, KeyVec& keys) const {
+        auto it = std::lower_bound(feature_keys_.begin(), feature_keys_.end(), uint64_t{s} << 40);
+        for (; it != feature_keys_.end() && (*it >> 40) == s; ++it) {
+            const size_t f = static_cast<size_t>(it - feature_keys_.begin());
+            for (uint32_t i = feature_begin_[f]; i < feature_begin_[f + 1]; ++i)
+                push(feature_pairs_[i], slot, keys);
+        }
+    }
+
     size_t num_rules_ = 0;
-    std::vector<EdgeSignature> sigs_;    // distinct lhs signatures, by (arity, pattern)
-    std::vector<uint32_t> sig_begin_;    // sigs_.size() + 1 offsets into pairs_
-    std::vector<uint32_t> pairs_;        // rule << 8 | lhs position, ascending per signature
+    std::vector<EdgeSignature> sigs_;      // distinct signatures of every lhs position, by less()
     uint32_t arity_begin_[MAX_ARITY + 2] = {};  // sigs_ of arity a: [arity_begin_[a], arity_begin_[a + 1])
+    std::vector<uint32_t> plain_begin_;    // sigs_.size() + 1 offsets into plain_pairs_
+    std::vector<uint32_t> plain_pairs_;    // rule << 8 | position, ascending per signature
+    std::vector<uint64_t> feature_keys_;   // distinct feature keys, ascending
+    std::vector<uint32_t> feature_begin_;  // feature_keys_.size() + 1 offsets into feature_pairs_
+    std::vector<uint32_t> feature_pairs_;  // rule << 8 | position, ascending per feature
+    std::vector<uint32_t> position_mask_;  // per signature: the anchor positions i of its features
 };
 
 // =============================================================================
 // Delta matching over every rule
 // =============================================================================
 
-// The pairs to scan for the produced edges, as ascending pair keys in `keys` (cleared first), the
-// slot being the produced edge's index. A produced edge outside the state contributes none, as in
-// find_delta_matches. `index` is built over Positions::All.
-template<typename SignatureAccessor, typename KeyVec>
+// The pairs to scan for the produced edges, as ascending distinct pair keys in `keys` (cleared
+// first), the slot being the produced edge's index. A produced edge outside the state contributes
+// none, as in find_delta_matches. `index` is built over Positions::All.
+template<typename EdgeAccessor, typename SignatureAccessor, typename KeyVec>
 void delta_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges,
+                 const AncestryCandidates& candidates, EdgeAccessor get_edge,
                  SignatureAccessor get_signature, const EdgeId* produced_edges,
                  uint8_t num_produced, KeyVec& keys) {
     keys.clear();
     for (uint8_t p = 0; p < num_produced; ++p) {
-        if (!state_edges.contains(produced_edges[p])) continue;
-        index.append_pairs(get_signature(produced_edges[p]), p, keys);
+        const EdgeId e = produced_edges[p];
+        if (!state_edges.contains(e)) continue;
+        index.append_pairs(
+            e, get_edge(e).vertices, get_signature(e), p,
+            [&](VertexId v, auto&& f) { candidates.for_each_edge_at(v, f); }, get_signature, keys);
     }
     std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 }
 
 // find_delta_matches over the rules [0, index.num_rules()): the same matches in the same order,
@@ -705,7 +854,8 @@ void find_delta_matches_indexed(
     uint8_t num_produced,
     KeyVec& keys
 ) {
-    delta_pairs(index, state_edges, get_signature, produced_edges, num_produced, keys);
+    delta_pairs(index, state_edges, candidates, get_edge, get_signature, produced_edges,
+                num_produced, keys);
     if (keys.empty()) return;
 
     const uint16_t first = LhsSignatureIndex::key_rule(keys[0]);

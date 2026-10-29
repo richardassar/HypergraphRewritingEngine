@@ -2619,8 +2619,8 @@ void ParallelEvolutionEngine::execute_match_task(
         // matches arrive through inherit_from_parent, at the parent's drain.
         if (task_based_matching_) {
             // One SCAN task per rule with a pair for a produced edge (delta_pairs), in rule order.
-            delta_pairs(delta_index_, s.edges, get_signature, ctx.produced_edges,
-                        ctx.num_produced, pairs);
+            delta_pairs(delta_index_, s.edges, cands, get_edge, get_signature,
+                        ctx.produced_edges, ctx.num_produced, pairs);
             for (size_t k = 0; k < pairs.size(); ++k) {
                 const uint16_t r = LhsSignatureIndex::key_rule(pairs[k]);
                 if (k > 0 && LhsSignatureIndex::key_rule(pairs[k - 1]) == r) continue;

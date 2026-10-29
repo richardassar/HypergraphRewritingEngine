@@ -149,7 +149,7 @@ matcher (`pattern_matcher.hpp`) and canonicalization (`ir_canonicalization.hpp`)
 - **`pattern_matcher.hpp`** -- the host's half of the join: candidate enumeration and emit, over `hgcommon/join_core.hpp` (templated on accessors).
   - `PatternMatchingContext<>`, `HostJoinContext<>` (the join's Ctx: `Candidate` carries the edge the enumerator already fetched)
   - free templates `validate_candidate`, `generate_candidates`, `emit_match`, `scan_pattern[_from_edge]`, `find_matches`, `find_delta_matches`
-  - `LhsSignatureIndex`: the (rule, lhs position) pairs of a rule table by lhs signature, over every position (delta matching) or each rule's seed position (full matching). `find_delta_matches_indexed` runs delta matching over every rule on the pairs `delta_pairs` reads from the index.
+  - `LhsSignatureIndex`: the (rule, lhs position) pairs of a rule table by lhs signature, over every position (delta matching) or each rule's seed position (full matching). Over every position a pair of a directed rule with a second lhs edge is listed only when the state holds an edge at the produced edge's vertex that the second edge's signature accepts (the neighbour filter). `find_delta_matches_indexed` runs delta matching over every rule on the pairs `delta_pairs` reads from the index.
   - `SignatureGroups`: a state's edges grouped by signature. `find_matches_indexed` runs full matching over every rule, seeding each rule from the groups `seed_pairs` reads from the index.
 - **`canonical_types.hpp`** -- shared canonicalization result types.
   - `CanonicalForm`, `VertexMapping`, `CanonicalizationResult` (`are_isomorphic`)

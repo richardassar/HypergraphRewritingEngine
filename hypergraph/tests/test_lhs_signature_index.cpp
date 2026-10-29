@@ -129,7 +129,7 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
         LhsSignatureIndex index;
         index.build(rules.data(), rules.size(), LhsSignatureIndex::Positions::All);
 
-        size_t total = 0;
+        size_t total = 0, listed = 0, accepted = 0;
         for (int trial = 0; trial < 12; ++trial) {
             // 1 to 7 produced edges of the state, and one edge outside it on the last trial.
             std::vector<EdgeId> produced;
@@ -148,8 +148,17 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
             ASSERT_EQ(indexed.size(), per_rule.size()) << n << " rules, trial " << trial;
             EXPECT_TRUE(indexed == per_rule) << n << " rules, trial " << trial;
             total += per_rule.size();
+            // The neighbour filter lists a subset of the pairs the signatures accept.
+            std::vector<uint64_t> all;
+            for (uint8_t p = 0; p < produced.size(); ++p)
+                if (edges.contains(produced[p])) index.append_pairs(get_sig(produced[p]), p, all);
+            std::sort(all.begin(), all.end());
+            EXPECT_TRUE(std::includes(all.begin(), all.end(), keys.begin(), keys.end()));
+            listed += keys.size();
+            accepted += all.size();
         }
         if (n >= 10) EXPECT_GT(total, 0u) << n << " rules";
+        if (n >= 776) EXPECT_LT(listed, accepted) << n << " rules";
     }
 }
 

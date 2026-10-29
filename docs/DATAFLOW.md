@@ -63,6 +63,7 @@ rules + initial state + steps + options
   │               state's edges of the signatures it allows │
   │       delta : for each PRODUCED edge, the (rule, lhs    │
   │               position) pairs its signature allows      │
+  │               and a state edge at its vertex allows     │
   │     EXPAND  : extend one edge at a time                 │
   │     complete_match                                      │
   │     dedup   : claim_match() -- content, not hash        │
