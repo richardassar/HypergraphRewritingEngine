@@ -703,44 +703,65 @@ public:
 
     size_t num_rules() const { return num_rules_; }
 
-    // Appends pair_key(rule, slot, pos) for the pairs whose lhs signature accepts edge `self`
-    // (vertices `verts`, signature data_sig) and whose neighbour feature some state edge at its
-    // vertices meets. edges_at(v, f) calls f(edge id, const Edge&) for every state edge holding v;
-    // sig_of(id) is that edge's signature. A pair can be appended more than once.
-    template<typename KeyVec, typename EdgesAt, typename SigOf>
-    void append_pairs(EdgeId self, const VertexId* verts, const EdgeSignature& data_sig,
-                      uint32_t slot, EdgesAt&& edges_at, SigOf&& sig_of, KeyVec& keys) const {
-        uint32_t accepted[kMaxAccepted];
-        uint32_t num_accepted = 0;
-        uint32_t positions = 0;
+    // The lhs signatures accepting a data signature, as ids: the first kMaxAccepted in `ids`, and
+    // their number in `count` (which can exceed kMaxAccepted).
+    static constexpr uint32_t kMaxAccepted = 64;
+    struct Accepted {
+        uint32_t ids[kMaxAccepted];
+        uint32_t count = 0;
+    };
+    void accepting(const EdgeSignature& data_sig, Accepted& out) const {
+        out.count = 0;
         for_each_accepting(data_sig, [&](uint32_t s) {
-            append_plain(s, slot, keys);
-            if (position_mask_[s] == 0) return;
-            positions |= position_mask_[s];
-            if (num_accepted < kMaxAccepted) accepted[num_accepted++] = s;
-            else append_features_of(s, slot, keys);
+            if (out.count < kMaxAccepted) out.ids[out.count] = s;
+            ++out.count;
         });
+    }
+
+    // Appends pair_key(rule, slot, pos) for the pairs whose lhs signature accepts edge `self`
+    // (vertices `verts`, signature data_sig, accepted by `acc`) and whose neighbour feature some
+    // state edge at its vertices meets. edges_at(v, f) calls f(edge id, const Edge&, signature,
+    // const Accepted&) for every state edge holding v. A pair can be appended more than once.
+    template<typename KeyVec, typename EdgesAt>
+    void append_pairs(EdgeId self, const VertexId* verts, const EdgeSignature& data_sig,
+                      const Accepted& acc, uint32_t slot, EdgesAt&& edges_at, KeyVec& keys) const {
+        if (acc.count > kMaxAccepted) {
+            // The list is cut short: every pair of every accepting signature, unfiltered.
+            for_each_accepting(data_sig, [&](uint32_t s) {
+                append_plain(s, slot, keys);
+                append_features_of(s, slot, keys);
+            });
+            return;
+        }
+        uint32_t positions = 0;
+        for (uint32_t n = 0; n < acc.count; ++n) {
+            append_plain(acc.ids[n], slot, keys);
+            positions |= position_mask_[acc.ids[n]];
+        }
         for (uint8_t i = 0; i < data_sig.arity && positions != 0; ++i) {
             if (!((positions >> i) & 1u)) continue;
             const VertexId v = verts[i];
-            edges_at(v, [&](EdgeId e, const auto& edge) {
+            edges_at(v, [&](EdgeId e, const auto& edge, const EdgeSignature& sig,
+                            const Accepted& b_acc) {
                 if (e == self) return;
-                const EdgeSignature& sig = sig_of(e);
                 for (uint8_t j = 0; j < edge.arity; ++j) {
                     if (edge.vertices[j] != v) continue;
-                    for_each_accepting(sig, [&](uint32_t b) {
-                        for (uint32_t n = 0; n < num_accepted; ++n) {
-                            if (!((position_mask_[accepted[n]] >> i) & 1u)) continue;
-                            append_feature(feature_key(accepted[n], i, b, j), slot, keys);
+                    for (uint32_t n = 0; n < acc.count; ++n) {
+                        const uint32_t a = acc.ids[n];
+                        if (!((position_mask_[a] >> i) & 1u)) continue;
+                        if (b_acc.count > kMaxAccepted) {
+                            append_features_where(a, i, j, sig, slot, keys);
+                            continue;
                         }
-                    });
+                        for (uint32_t m = 0; m < b_acc.count; ++m)
+                            append_feature(feature_key(a, i, b_acc.ids[m], j), slot, keys);
+                    }
                 }
             });
         }
     }
 
 private:
-    static constexpr uint32_t kMaxAccepted = 64;
 
     static bool less(const EdgeSignature& a, const EdgeSignature& b) {
         if (a.arity != b.arity) return a.arity < b.arity;
@@ -792,6 +813,19 @@ private:
                 push(feature_pairs_[i], slot, keys);
         }
     }
+    // The pairs of the features (a, i, b, j) whose b accepts neighbour signature `sig`.
+    template<typename KeyVec>
+    void append_features_where(uint32_t a, uint8_t i, uint8_t j, const EdgeSignature& sig,
+                               uint32_t slot, KeyVec& keys) const {
+        auto it = std::lower_bound(feature_keys_.begin(), feature_keys_.end(), uint64_t{a} << 40);
+        for (; it != feature_keys_.end() && (*it >> 40) == a; ++it) {
+            if (((*it >> 8) & 0xFFu) != i || (*it & 0xFFu) != j) continue;
+            if (!signature_compatible(sig, sigs_[(*it >> 16) & 0xFFFFFFu])) continue;
+            const size_t f = static_cast<size_t>(it - feature_keys_.begin());
+            for (uint32_t p = feature_begin_[f]; p < feature_begin_[f + 1]; ++p)
+                push(feature_pairs_[p], slot, keys);
+        }
+    }
 
     size_t num_rules_ = 0;
     std::vector<EdgeSignature> sigs_;      // distinct signatures of every lhs position, by less()
@@ -817,12 +851,22 @@ void delta_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges
                  SignatureAccessor get_signature, const EdgeId* produced_edges,
                  uint8_t num_produced, KeyVec& keys) {
     keys.clear();
+    LhsSignatureIndex::Accepted acc, neighbour;
     for (uint8_t p = 0; p < num_produced; ++p) {
         const EdgeId e = produced_edges[p];
         if (!state_edges.contains(e)) continue;
+        const EdgeSignature& sig = get_signature(e);
+        index.accepting(sig, acc);
         index.append_pairs(
-            e, get_edge(e).vertices, get_signature(e), p,
-            [&](VertexId v, auto&& f) { candidates.for_each_edge_at(v, f); }, get_signature, keys);
+            e, get_edge(e).vertices, sig, acc, p,
+            [&](VertexId v, auto&& f) {
+                candidates.for_each_edge_at(v, [&](EdgeId x, const auto& edge) {
+                    const EdgeSignature& x_sig = get_signature(x);
+                    index.accepting(x_sig, neighbour);
+                    f(x, edge, x_sig, neighbour);
+                });
+            },
+            keys);
     }
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
@@ -867,43 +911,85 @@ void find_delta_matches_indexed(
 // Full matching over every rule
 // =============================================================================
 
-// A state's edges in the state's order, and the same edges by vertex (each edge once per distinct
-// vertex it holds). One pass over the state's edge set and one sort.
+// A state's edges in the state's order (slots), the same edges by vertex (each edge once per
+// distinct vertex it holds), and per distinct signature the lhs signatures accepting it
+// (LhsSignatureIndex::accepting, once per signature). One pass over the state's edge set and one
+// sort.
 class StateEdges {
 public:
-    template<typename EdgeAccessor>
-    void build(const SparseBitset& state_edges, EdgeAccessor get_edge) {
+    template<typename EdgeAccessor, typename SignatureAccessor>
+    void build(const SparseBitset& state_edges, EdgeAccessor get_edge,
+               SignatureAccessor get_signature, const LhsSignatureIndex& index) {
         edges_.clear();
+        class_of_.clear();
         by_vertex_.clear();
+        classes_.clear();
+        accepted_.clear();
+        slots_.assign(64, 0u);
         state_edges.for_each([&](EdgeId e) {
+            const uint32_t slot = static_cast<uint32_t>(edges_.size());
             edges_.push_back(e);
+            class_of_.push_back(class_of(get_signature(e), index));
             const auto& edge = get_edge(e);
             for (uint8_t i = 0; i < edge.arity; ++i) {
                 bool repeat = false;
                 for (uint8_t j = 0; j < i && !repeat; ++j) repeat = edge.vertices[j] == edge.vertices[i];
-                if (!repeat) by_vertex_.push_back({edge.vertices[i], e});
+                if (!repeat) by_vertex_.push_back({edge.vertices[i], slot});
             }
         });
         std::sort(by_vertex_.begin(), by_vertex_.end(), [](const Entry& a, const Entry& b) {
-            return a.vertex != b.vertex ? a.vertex < b.vertex : a.edge < b.edge;
+            return a.vertex != b.vertex ? a.vertex < b.vertex : a.slot < b.slot;
         });
     }
 
     uint32_t size() const { return static_cast<uint32_t>(edges_.size()); }
     EdgeId edge(uint32_t slot) const { return edges_[slot]; }
+    const EdgeSignature& signature(uint32_t slot) const { return classes_[class_of_[slot]]; }
+    const LhsSignatureIndex::Accepted& accepted(uint32_t slot) const {
+        return accepted_[class_of_[slot]];
+    }
 
-    // f(edge id, const Edge&) for every edge of the state holding v, ascending.
-    template<typename EdgeAccessor, typename F>
-    void for_each_edge_at(VertexId v, EdgeAccessor get_edge, F&& f) const {
+    // f(slot) for every edge of the state holding v, in slot order.
+    template<typename F>
+    void for_each_slot_at(VertexId v, F&& f) const {
         auto it = std::lower_bound(by_vertex_.begin(), by_vertex_.end(), v,
                                    [](const Entry& a, VertexId x) { return a.vertex < x; });
-        for (; it != by_vertex_.end() && it->vertex == v; ++it) f(it->edge, get_edge(it->edge));
+        for (; it != by_vertex_.end() && it->vertex == v; ++it) f(it->slot);
     }
 
 private:
-    struct Entry { VertexId vertex; EdgeId edge; };
+    // The class of `sig`, added on first sight. slots_ is open addressing over
+    // EdgeSignature::hash(), an entry being class + 1, kept under half full.
+    uint32_t class_of(const EdgeSignature& sig, const LhsSignatureIndex& index) {
+        if (2 * (classes_.size() + 1) > slots_.size()) {
+            std::vector<uint32_t> old(slots_.size() * 2, 0u);
+            old.swap(slots_);
+            for (const uint32_t entry : old)
+                if (entry != 0) slots_[probe(classes_[entry - 1])] = entry;
+        }
+        const size_t at = probe(sig);
+        if (slots_[at] == 0) {
+            classes_.push_back(sig);
+            accepted_.emplace_back();
+            index.accepting(sig, accepted_.back());
+            slots_[at] = static_cast<uint32_t>(classes_.size());
+        }
+        return slots_[at] - 1;
+    }
+    // The slot of slots_ holding `sig`, or the empty one where it goes.
+    size_t probe(const EdgeSignature& sig) const {
+        const size_t mask = slots_.size() - 1;
+        for (size_t at = sig.hash() & mask;; at = (at + 1) & mask)
+            if (slots_[at] == 0 || classes_[slots_[at] - 1] == sig) return at;
+    }
+
+    struct Entry { VertexId vertex; uint32_t slot; };
     std::vector<EdgeId> edges_;
+    std::vector<uint32_t> class_of_;   // per slot
     std::vector<Entry> by_vertex_;
+    std::vector<EdgeSignature> classes_;
+    std::vector<LhsSignatureIndex::Accepted> accepted_;  // per class
+    std::vector<uint32_t> slots_;
 };
 
 // The (rule, state edge) seeds of a full match, as ascending distinct pair keys in `keys` (cleared
@@ -915,12 +1001,16 @@ void seed_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges,
                 EdgeAccessor get_edge, SignatureAccessor get_signature, StateEdges& edges,
                 KeyVec& keys) {
     keys.clear();
-    edges.build(state_edges, get_edge);
+    edges.build(state_edges, get_edge, get_signature, index);
     for (uint32_t s = 0; s < edges.size(); ++s) {
         const EdgeId e = edges.edge(s);
         index.append_pairs(
-            e, get_edge(e).vertices, get_signature(e), s,
-            [&](VertexId v, auto&& f) { edges.for_each_edge_at(v, get_edge, f); }, get_signature,
+            e, get_edge(e).vertices, edges.signature(s), edges.accepted(s), s,
+            [&](VertexId v, auto&& f) {
+                edges.for_each_slot_at(v, [&](uint32_t t) {
+                    f(edges.edge(t), get_edge(edges.edge(t)), edges.signature(t), edges.accepted(t));
+                });
+            },
             keys);
     }
     std::sort(keys.begin(), keys.end());
