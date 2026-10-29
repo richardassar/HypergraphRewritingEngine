@@ -180,6 +180,7 @@ create_test_executable(all_tests
     ../hypergraph/tests/test_initial_conditions.cpp
     ../hypergraph/tests/ir_pinned_states.hpp
     ../hypergraph/tests/test_pattern_matching.cpp
+    ../hypergraph/tests/test_lhs_signature_index.cpp
     ../hypergraph/tests/test_match_completeness.cpp
     ../hypergraph/tests/test_match_dedup_exactness.cpp
     ../hypergraph/tests/test_parallel_evolution.cpp
@@ -256,6 +257,7 @@ create_test_executable(evolution_tests
     test_helpers.hpp
     test_helpers.cpp
     ../hypergraph/tests/test_pattern_matching.cpp
+    ../hypergraph/tests/test_lhs_signature_index.cpp
     ../hypergraph/tests/test_match_completeness.cpp
     ../hypergraph/tests/test_match_dedup_exactness.cpp
     ../hypergraph/tests/test_parallel_evolution.cpp

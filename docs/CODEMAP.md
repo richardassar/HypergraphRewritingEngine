@@ -149,6 +149,7 @@ matcher (`pattern_matcher.hpp`) and canonicalization (`ir_canonicalization.hpp`)
 - **`pattern_matcher.hpp`** -- the host's half of the join: candidate enumeration and emit, over `hgcommon/join_core.hpp` (templated on accessors).
   - `PatternMatchingContext<>`, `HostJoinContext<>` (the join's Ctx: `Candidate` carries the edge the enumerator already fetched)
   - free templates `validate_candidate`, `generate_candidates`, `emit_match`, `scan_pattern[_from_edge]`, `find_matches`, `find_delta_matches`
+  - `LhsSignatureIndex`: the (rule, lhs position) pairs of a rule table by lhs signature. `find_delta_matches_indexed` runs delta matching over every rule on the pairs `delta_pairs` reads from the index.
 - **`canonical_types.hpp`** -- shared canonicalization result types.
   - `CanonicalForm`, `VertexMapping`, `CanonicalizationResult` (`are_isomorphic`)
 - **`ir_canonicalization.hpp`** -- host face of the McKay individualization-refinement exact canonicalizer; the algorithm is `hgcommon/ir_core.hpp`, shared with the device.
@@ -489,7 +490,7 @@ No suite here is part of any build; all three are gates run by `ctest`.
 ## Tests
 
 - **`testing/`** -- `main.cpp` (gtest entry), `test_helpers.hpp` + **`test_helpers.cpp`** (the canonical-form comparisons and the WolframScript shell-out, in all six test targets), `CMakeLists.txt` (fetches GoogleTest, builds `all_tests` + subset targets `core_tests`/`evolution_tests`/`causal_tests`/`stress_tests`/`integration_tests`).
-- **`hypergraph/tests/*.cpp`** -- CPU suites: `test_concurrent_map`, `test_quotient_completeness`, `test_causal_tr_exactness`, `test_ir_canonicalization`, `test_sparse_bitset`, `test_initial_conditions`, `test_pattern_matching`, `test_parallel_evolution`, `test_multiple_initial_states`, `test_evolution_limits`, `test_sampling_reproducibility`, `test_transition_cost`, `test_event_ordering`, `test_causal_branchial`, `test_event_canonicalization`, `test_determinism_fuzzing`, `test_blackhole_idempotent`, `test_grid_performance`, `test_repeated_invocation`, `test_reference_oracle`.
+- **`hypergraph/tests/*.cpp`** -- CPU suites: `test_concurrent_map`, `test_quotient_completeness`, `test_causal_tr_exactness`, `test_ir_canonicalization`, `test_sparse_bitset`, `test_initial_conditions`, `test_pattern_matching`, `test_lhs_signature_index`, `test_parallel_evolution`, `test_multiple_initial_states`, `test_evolution_limits`, `test_sampling_reproducibility`, `test_transition_cost`, `test_event_ordering`, `test_causal_branchial`, `test_event_canonicalization`, `test_determinism_fuzzing`, `test_blackhole_idempotent`, `test_grid_performance`, `test_repeated_invocation`, `test_reference_oracle`.
 
 ## `benchmarks/` + `benchmarking/`
 

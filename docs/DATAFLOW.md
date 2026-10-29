@@ -60,8 +60,8 @@ rules + initial state + steps + options
   │     SCAN                                                │
   │       full  : anchor on rule.match_order[0], the        │
   │               most-constrained pattern edge             │
-  │       delta : for each PRODUCED edge, try it at EVERY   │
-  │               pattern position  (:1719-1732)            │
+  │       delta : for each PRODUCED edge, the (rule, lhs    │
+  │               position) pairs its signature allows      │
   │     EXPAND  : extend one edge at a time                 │
   │     complete_match                                      │
   │     dedup   : claim_match() -- content, not hash        │

@@ -551,6 +551,9 @@ public:
     // (expand_undirected_rules). Matching runs over the first num_base_rules_.
     std::vector<RewriteRule> rules_;
     size_t num_base_rules_{0};
+    // rules_[0, num_base_rules_) by lhs signature, for delta matching. Built by
+    // configure_identity_and_quotient at the start of evolve().
+    LhsSignatureIndex delta_index_;
     bool undirected_{false};
     bool rules_expanded_{false};
     // order_rule_key of every table entry, for the held sets of "EventOrderingFunction".

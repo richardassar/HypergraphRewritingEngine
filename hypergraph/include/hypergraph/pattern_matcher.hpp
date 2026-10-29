@@ -2,6 +2,7 @@
 #include "hgcommon/namespace.hpp"
 
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -580,6 +581,132 @@ void find_delta_matches(
 
             scan_pattern_from_edge(ctx, produced, pos);
         }
+    }
+}
+
+// =============================================================================
+// Rule index by left-hand signature
+// =============================================================================
+// The (rule, lhs position) pairs whose pattern signature accepts a data edge. Built once from the
+// rule table, keyed by the distinct lhs signatures: a data edge is tested with
+// signature_compatible against the distinct lhs signatures of its own arity, and each accepting
+// signature lists its pairs. The key is the pattern side because the data side has Bell(a)
+// repetition patterns at arity a (about 1e10 at arity 16).
+class LhsSignatureIndex {
+public:
+    // Pair key: rule in bits 40-55, a caller's slot (a produced edge) in bits 8-39, lhs position
+    // in bits 0-7. Ascending keys run one rule after another, and within a rule by slot, then
+    // position.
+    static uint64_t pair_key(uint16_t rule, uint32_t slot, uint8_t pos) {
+        return (uint64_t{rule} << 40) | (uint64_t{slot} << 8) | pos;
+    }
+    static uint16_t key_rule(uint64_t key) { return static_cast<uint16_t>(key >> 40); }
+    static uint32_t key_slot(uint64_t key) { return static_cast<uint32_t>(key >> 8); }
+    static uint8_t key_pos(uint64_t key) { return static_cast<uint8_t>(key); }
+
+    void build(const RewriteRule* rules, size_t num_rules) {
+        num_rules_ = num_rules;
+        sigs_.clear();
+        sig_begin_.clear();
+        pairs_.clear();
+        struct Entry { EdgeSignature sig; uint32_t pair; };
+        std::vector<Entry> all;
+        for (size_t r = 0; r < num_rules; ++r)
+            for (uint8_t pos = 0; pos < rules[r].num_lhs_edges; ++pos)
+                all.push_back({rules[r].lhs_sig[pos], static_cast<uint32_t>((r << 8) | pos)});
+        // By (arity, pattern), then by (rule, position): each signature's pairs are one ascending
+        // run, and the signatures of one arity are adjacent.
+        std::stable_sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) {
+            if (a.sig.arity != b.sig.arity) return a.sig.arity < b.sig.arity;
+            return std::memcmp(a.sig.pattern, b.sig.pattern, a.sig.arity) < 0;
+        });
+        for (size_t i = 0; i < all.size(); ++i) {
+            if (i == 0 || all[i].sig != all[i - 1].sig) {
+                sigs_.push_back(all[i].sig);
+                sig_begin_.push_back(static_cast<uint32_t>(pairs_.size()));
+            }
+            pairs_.push_back(all[i].pair);
+        }
+        sig_begin_.push_back(static_cast<uint32_t>(pairs_.size()));
+        uint32_t s = 0;
+        for (uint32_t a = 0; a <= MAX_ARITY + 1u; ++a) {
+            while (s < sigs_.size() && sigs_[s].arity < a) ++s;
+            arity_begin_[a] = s;
+        }
+    }
+
+    size_t num_rules() const { return num_rules_; }
+
+    // Appends pair_key(rule, slot, pos) for every pair whose lhs signature accepts data_sig.
+    template<typename KeyVec>
+    void append_pairs(const EdgeSignature& data_sig, uint32_t slot, KeyVec& keys) const {
+        if (data_sig.arity > MAX_ARITY) return;
+        for (uint32_t s = arity_begin_[data_sig.arity]; s < arity_begin_[data_sig.arity + 1u]; ++s) {
+            if (!signature_compatible(data_sig, sigs_[s])) continue;
+            for (uint32_t i = sig_begin_[s]; i < sig_begin_[s + 1]; ++i)
+                keys.push_back(pair_key(static_cast<uint16_t>(pairs_[i] >> 8), slot,
+                                        static_cast<uint8_t>(pairs_[i])));
+        }
+    }
+
+private:
+    size_t num_rules_ = 0;
+    std::vector<EdgeSignature> sigs_;    // distinct lhs signatures, by (arity, pattern)
+    std::vector<uint32_t> sig_begin_;    // sigs_.size() + 1 offsets into pairs_
+    std::vector<uint32_t> pairs_;        // rule << 8 | lhs position, ascending per signature
+    uint32_t arity_begin_[MAX_ARITY + 2] = {};  // sigs_ of arity a: [arity_begin_[a], arity_begin_[a + 1])
+};
+
+// =============================================================================
+// Delta matching over every rule
+// =============================================================================
+
+// The pairs to scan for the produced edges, as ascending pair keys in `keys` (cleared first), the
+// slot being the produced edge's index. A produced edge outside the state contributes none, as in
+// find_delta_matches.
+template<typename SignatureAccessor, typename KeyVec>
+void delta_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges,
+                 SignatureAccessor get_signature, const EdgeId* produced_edges,
+                 uint8_t num_produced, KeyVec& keys) {
+    keys.clear();
+    for (uint8_t p = 0; p < num_produced; ++p) {
+        if (!state_edges.contains(produced_edges[p])) continue;
+        index.append_pairs(get_signature(produced_edges[p]), p, keys);
+    }
+    std::sort(keys.begin(), keys.end());
+}
+
+// find_delta_matches over the rules [0, index.num_rules()): the same matches in the same order,
+// scanning only the pairs delta_pairs lists. One context serves every rule.
+template<typename EdgeAccessor, typename SignatureAccessor, typename MatchCallback, typename KeyVec>
+void find_delta_matches_indexed(
+    const LhsSignatureIndex& index,
+    const RewriteRule* rules,
+    StateId state_id,
+    const SparseBitset& state_edges,
+    const AncestryCandidates& candidates,
+    EdgeAccessor get_edge,
+    SignatureAccessor get_signature,
+    MatchCallback&& on_match,
+    const EdgeId* produced_edges,
+    uint8_t num_produced,
+    KeyVec& keys
+) {
+    delta_pairs(index, state_edges, get_signature, produced_edges, num_produced, keys);
+    if (keys.empty()) return;
+
+    const uint16_t first = LhsSignatureIndex::key_rule(keys[0]);
+    PatternMatchingContext<EdgeAccessor, SignatureAccessor> ctx(
+        &rules[first], first, state_id, &state_edges,
+        &candidates, get_edge, get_signature,
+        std::forward<MatchCallback>(on_match)
+    );
+    for (const uint64_t key : keys) {
+        const uint16_t r = LhsSignatureIndex::key_rule(key);
+        ctx.rule = &rules[r];
+        ctx.rule_index = r;
+        scan_pattern_from_edge(ctx, produced_edges[LhsSignatureIndex::key_slot(key)],
+                               LhsSignatureIndex::key_pos(key));
     }
 }
 

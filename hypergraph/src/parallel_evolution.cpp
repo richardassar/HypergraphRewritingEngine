@@ -2092,6 +2092,7 @@ void ParallelEvolutionEngine::configure_identity_and_quotient() {
         for (size_t t = 0; t < rules_.size(); ++t)
             order_rule_keys_[t] = order_rule_key(static_cast<uint16_t>(t));
     }
+    delta_index_.build(rules_.data(), num_base_rules_);
     hg_->set_undirected(undirected_);
 
     // Positional identity reads ranks from each raw state's own canonical labelling, and the
@@ -2614,9 +2615,14 @@ void ParallelEvolutionEngine::execute_match_task(
 
         // Only the matches that use a produced edge are found here. The parent's surviving
         // matches arrive through inherit_from_parent, at the parent's drain.
+        SVec<uint64_t> pairs;
         if (task_based_matching_) {
-            // Task-based delta matching: spawn SCAN tasks for each rule
-            for (uint16_t r = 0; r < num_base_rules_; ++r) {
+            // One SCAN task per rule with a pair for a produced edge (delta_pairs), in rule order.
+            delta_pairs(delta_index_, s.edges, get_signature, ctx.produced_edges,
+                        ctx.num_produced, pairs);
+            for (size_t k = 0; k < pairs.size(); ++k) {
+                const uint16_t r = LhsSignatureIndex::key_rule(pairs[k]);
+                if (k > 0 && LhsSignatureIndex::key_rule(pairs[k - 1]) == r) continue;
                 ScanTaskData scan_data;
                 scan_data.state = state;
                 scan_data.rule_index = r;
@@ -2634,12 +2640,9 @@ void ParallelEvolutionEngine::execute_match_task(
         // Synchronous delta matching
         DEBUG_LOG("SYNC_DELTA_MATCH state=%u step=%u rules=%zu produced=%u",
                   state, step, rules_.size(), ctx.num_produced);
-        for (uint16_t r = 0; r < num_base_rules_; ++r) {
-            find_delta_matches(
-                rules_[r], r, state, s.edges, cands, get_edge, get_signature, on_match,
-                ctx.produced_edges, ctx.num_produced
-            );
-        }
+        find_delta_matches_indexed(delta_index_, rules_.data(), state, s.edges, cands, get_edge,
+                                   get_signature, on_match, ctx.produced_edges,
+                                   ctx.num_produced, pairs);
     } else {
         // FULL MATCHING MODE (initial state or forwarding disabled)
         HG_STAT(stats_.mine().full_pattern_matches.bump(1));
@@ -3534,14 +3537,16 @@ void ParallelEvolutionEngine::match_held(StateId state, const MatchContext& ctx)
     // produced edges is found k times and held once.
     const State& s = hg_->get_state(state);
     const AncestryCandidates in_child{hg_, state, &s.edges, &held.adjacency};
-    for (uint16_t r = 0; r < num_base_rules_; ++r)
-        find_delta_matches(rules_[r], r, state, s.edges, in_child, get_edge, get_signature,
-                           [&](uint16_t rule, const EdgeId* edges, uint8_t n,
-                               const VariableBinding&, StateId) {
-                               held.add(held.event_order != 0 ? 0 : lineage_key(rule, edges, n),
-                                        rule, edges, n);
-                           },
-                           ctx.produced_edges, static_cast<uint8_t>(ctx.num_produced));
+    SVec<uint64_t> pairs;
+    find_delta_matches_indexed(delta_index_, rules_.data(), state, s.edges, in_child, get_edge,
+                               get_signature,
+                               [&](uint16_t rule, const EdgeId* edges, uint8_t n,
+                                   const VariableBinding&, StateId) {
+                                   held.add(held.event_order != 0 ? 0
+                                                                  : lineage_key(rule, edges, n),
+                                            rule, edges, n);
+                               },
+                               ctx.produced_edges, static_cast<uint8_t>(ctx.num_produced), pairs);
     HG_STAT(stats_.mine().delta_pattern_matches.bump(1));
     match_join_for(state)->held = ctx.held;
 }
