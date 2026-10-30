@@ -314,7 +314,7 @@ struct HostJoinContext {
     // Every enumeration branch in generate_candidates is already filtered by the state's edge
     // bitset, so a candidate reaching the join is in the state by construction. A SEEDED join
     // takes its anchor from the caller, not from the enumerator, so the anchor's membership is
-    // checked at the call site (find_delta_matches) instead.
+    // checked at the call site (delta_pairs) instead.
     bool usable(EdgeId) const { return true; }
 
     bool aborted() const {
@@ -536,52 +536,6 @@ void scan_pattern_from_edge(
     };
     if (mc.rule->und.undirected) run(std::true_type{});
     else run(std::false_type{});
-}
-
-// Find matches that include at least one of the produced edges
-// This is used for delta matching: only search for NEW patterns
-template<typename EdgeAccessor, typename SignatureAccessor, typename MatchCallback>
-void find_delta_matches(
-    const RewriteRule& rule,
-    uint16_t rule_index,
-    StateId state_id,
-    const SparseBitset& state_edges,
-    const AncestryCandidates& candidates,
-    EdgeAccessor get_edge,
-    SignatureAccessor get_signature,
-    MatchCallback&& on_match,
-    const EdgeId* produced_edges,
-    uint8_t num_produced,
-    std::atomic<bool>* should_terminate = nullptr,
-    std::atomic<size_t>* matches_found = nullptr,
-    size_t max_matches = SIZE_MAX
-) {
-    if (num_produced == 0) return;
-
-    PatternMatchingContext<EdgeAccessor, SignatureAccessor> ctx(
-        &rule, rule_index, state_id, &state_edges,
-        &candidates, get_edge, get_signature,
-        std::forward<MatchCallback>(on_match)
-    );
-
-    ctx.should_terminate = should_terminate;
-    ctx.matches_found = matches_found;
-    ctx.max_matches = max_matches;
-
-    // For each produced edge, try it at each pattern position
-    // This ensures we find all matches that include at least one produced edge
-    for (uint8_t p = 0; p < num_produced; ++p) {
-        EdgeId produced = produced_edges[p];
-
-        // Skip if edge not in state (shouldn't happen, but safety check)
-        if (!state_edges.contains(produced)) continue;
-
-        for (uint8_t pos = 0; pos < rule.num_lhs_edges; ++pos) {
-            if (should_terminate && should_terminate->load()) return;
-
-            scan_pattern_from_edge(ctx, produced, pos);
-        }
-    }
 }
 
 // =============================================================================
@@ -844,7 +798,7 @@ private:
 
 // The pairs to scan for the produced edges, as ascending distinct pair keys in `keys` (cleared
 // first), the slot being the produced edge's index. A produced edge outside the state contributes
-// none, as in find_delta_matches. `index` is built over Positions::All.
+// none. `index` is built over Positions::All.
 template<typename EdgeAccessor, typename SignatureAccessor, typename KeyVec>
 void delta_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges,
                  const AncestryCandidates& candidates, EdgeAccessor get_edge,
@@ -872,8 +826,9 @@ void delta_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 }
 
-// find_delta_matches over the rules [0, index.num_rules()): the same matches in the same order,
-// scanning only the pairs delta_pairs lists. One context serves every rule.
+// The matches that hold at least one produced edge, over the rules [0, index.num_rules()), each
+// reported once per produced edge it holds, scanning only the pairs delta_pairs lists. One
+// context serves every rule.
 template<typename EdgeAccessor, typename SignatureAccessor, typename MatchCallback, typename KeyVec>
 void find_delta_matches_indexed(
     const LhsSignatureIndex& index,

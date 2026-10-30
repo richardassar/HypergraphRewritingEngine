@@ -1,5 +1,5 @@
 // The matchers over every rule (find_delta_matches_indexed, find_matches_indexed) against the
-// per-rule matchers (find_delta_matches, find_matches) run over every rule, on rule tables of 1,
+// per-rule full matcher (find_matches) run over every rule, on rule tables of 1,
 // 10, 776 and 8,362 rules whose edges take many repetition patterns of arity 1 to 6, over a state
 // whose edges take the same patterns; and the pairs the neighbour filter lists against the pairs
 // the signatures accept.
@@ -138,7 +138,11 @@ std::vector<uint64_t> accepted_pairs(const std::vector<RewriteRule>& rules,
 
 }  // namespace
 
-TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
+// The indexed delta matcher reports the full matches that hold at least one produced edge: its
+// distinct matches equal those of the full per-rule matcher (find_matches, the engine's matcher
+// for a state's other edges) restricted to matches holding a produced edge. A match holding two
+// produced edges is reported once per produced edge.
+TEST(LhsSignatureIndex, DeltaMatchesAreTheFullMatchesHoldingAProducedEdge) {
     World w;
     const SparseBitset& edges = w.hg->get_state(w.state).edges;
     const AncestryCandidates cands{w.hg.get(), w.state, &edges};
@@ -149,6 +153,10 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
         const std::vector<RewriteRule> rules = w.rules(n);
         LhsSignatureIndex index;
         index.build(rules.data(), rules.size(), LhsSignatureIndex::Positions::All);
+        std::vector<Found> full;
+        for (size_t r = 0; r < n; ++r)
+            find_matches(rules[r], static_cast<uint16_t>(r), w.state, edges, cands, get_edge, get_sig,
+                         collector(full, rules));
 
         size_t total = 0, listed = 0, accepted = 0;
         for (int trial = 0; trial < 12; ++trial) {
@@ -157,18 +165,26 @@ TEST(LhsSignatureIndex, DeltaMatchesEqualThePerRuleScanInOrder) {
             const uint32_t k = 1 + draw(w.rng, 7);
             for (uint32_t i = 0; i < k; ++i) produced.push_back(w.ids[draw(w.rng, 80)]);
             if (trial == 11) produced.push_back(w.outside);
-            std::vector<Found> per_rule, indexed;
-            for (size_t r = 0; r < n; ++r)
-                find_delta_matches(rules[r], static_cast<uint16_t>(r), w.state, edges, cands,
-                                   get_edge, get_sig, collector(per_rule, rules), produced.data(),
-                                   static_cast<uint8_t>(produced.size()));
+            std::vector<Found> indexed, reference;
             std::vector<uint64_t> keys;
             find_delta_matches_indexed(index, rules.data(), w.state, edges, cands, get_edge, get_sig,
                                        collector(indexed, rules), produced.data(),
                                        static_cast<uint8_t>(produced.size()), keys);
-            ASSERT_EQ(indexed.size(), per_rule.size()) << n << " rules, trial " << trial;
-            EXPECT_TRUE(indexed == per_rule) << n << " rules, trial " << trial;
-            total += per_rule.size();
+            for (const Found& f : full)
+                for (EdgeId e : f.edges)
+                    if (std::find(produced.begin(), produced.end(), e) != produced.end()) {
+                        reference.push_back(f);
+                        break;
+                    }
+            std::sort(indexed.begin(), indexed.end());
+            std::sort(reference.begin(), reference.end());
+            const size_t reported = indexed.size();
+            indexed.erase(std::unique(indexed.begin(), indexed.end()), indexed.end());
+            EXPECT_TRUE(indexed == reference) << n << " rules, trial " << trial << ": " << indexed.size()
+                                              << " distinct delta matches, " << reference.size()
+                                              << " full matches holding a produced edge";
+            EXPECT_GE(reported, indexed.size());
+            total += reference.size();
             // The neighbour filter lists a subset of the pairs the signatures accept.
             const std::vector<uint64_t> all = accepted_pairs(rules, produced, edges, get_sig, false);
             EXPECT_TRUE(std::includes(all.begin(), all.end(), keys.begin(), keys.end()));

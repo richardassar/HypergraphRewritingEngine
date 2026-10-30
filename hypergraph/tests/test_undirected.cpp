@@ -631,14 +631,17 @@ TEST(UndirectedMatcher, EmitsEachBindingOnceUnderItsVariant) {
         const size_t orbit = table[0].und.num_aut + 1u;
         EXPECT_EQ(full.size() * orbit, expected.size());
         EXPECT_EQ(std::set<std::vector<uint64_t>>(full.begin(), full.end()).size(), full.size());
+        LhsSignatureIndex index;
+        index.build(table.data(), 1, LhsSignatureIndex::Positions::All);
+        std::vector<uint64_t> keys;
         for (EdgeId e : ids) {
             std::multiset<std::vector<uint64_t>> seeded;
-            find_delta_matches(table[0], 0, s, edges, cands, get_edge,
-                               [&](EdgeId x) { return EdgeSignature::from_edge(
-                                                   hg.get_edge(x).vertices, hg.get_edge(x).arity); },
-                               [&](uint16_t rid, const EdgeId* m, uint8_t k,
-                                   const VariableBinding& b, StateId) { check(rid, m, k, b, seeded); },
-                               &e, 1);
+            find_delta_matches_indexed(index, table.data(), s, edges, cands, get_edge,
+                                       [&](EdgeId x) { return EdgeSignature::from_edge(
+                                                           hg.get_edge(x).vertices, hg.get_edge(x).arity); },
+                                       [&](uint16_t rid, const EdgeId* m, uint8_t k,
+                                           const VariableBinding& b, StateId) { check(rid, m, k, b, seeded); },
+                                       &e, 1, keys);
         }
     }
 }
