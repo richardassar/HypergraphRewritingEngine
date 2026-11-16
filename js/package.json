@@ -30,8 +30,14 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/WolframInstitute/HypergraphRewritingEngine.git",
+    "url": "git+https://github.com/WolframInstitute/HypergraphRewritingEngine.git",
     "directory": "js"
   },
-  "keywords": ["hypergraph", "rewriting", "multiway", "wolfram-model", "webassembly"]
+  "keywords": [
+    "hypergraph",
+    "rewriting",
+    "multiway",
+    "wolfram-model",
+    "webassembly"
+  ]
 }
