@@ -662,6 +662,8 @@ public:
     }
 
     size_t num_rules() const { return num_rules_; }
+    // True when some pair is filed under a neighbour feature.
+    bool has_features() const { return !feature_keys_.empty(); }
 
     // The lhs signatures accepting a data signature, as ids: the first kMaxAccepted in `ids`, and
     // their number in `count` (which can exceed kMaxAccepted).
@@ -909,8 +911,10 @@ void find_delta_matches_indexed(
 // A state's edges in the state's order (slots), the same edges by vertex (each edge once per
 // distinct vertex it holds), and per distinct signature the lhs signatures accepting it
 // (LhsSignatureIndex::accepting, once per signature). One pass over the state's edge set and one
-// sort. The arrays are on the calling thread's scratch arena (worker_scratch(), reset at the end of
-// each job), so a StateEdges lives no longer than the job that builds it.
+// sort; the by-vertex list and its sort only for an index with a neighbour filter
+// (LhsSignatureIndex::has_features), the only reader of it. The arrays are on the calling thread's
+// scratch arena (worker_scratch(), reset at the end of each job), so a StateEdges lives no longer
+// than the job that builds it.
 class StateEdges {
 public:
     template<typename EdgeAccessor, typename SignatureAccessor>
@@ -923,13 +927,15 @@ public:
         accepted_.clear();
         slots_.assign(64, 0u);
         const size_t n = state_edges.count();
+        const bool by_vertex = index.has_features();
         edges_.reserve(n);
         class_of_.reserve(n);
-        by_vertex_.reserve(2 * n);
+        if (by_vertex) by_vertex_.reserve(2 * n);
         state_edges.for_each([&](EdgeId e) {
             const uint32_t slot = static_cast<uint32_t>(edges_.size());
             edges_.push_back(e);
             class_of_.push_back(class_of(get_signature(e), index));
+            if (!by_vertex) return;
             const auto& edge = get_edge(e);
             for (uint8_t i = 0; i < edge.arity; ++i) {
                 bool repeat = false;
@@ -937,9 +943,10 @@ public:
                 if (!repeat) by_vertex_.push_back({edge.vertices[i], slot});
             }
         });
-        std::sort(by_vertex_.begin(), by_vertex_.end(), [](const Entry& a, const Entry& b) {
-            return a.vertex != b.vertex ? a.vertex < b.vertex : a.slot < b.slot;
-        });
+        if (by_vertex)
+            std::sort(by_vertex_.begin(), by_vertex_.end(), [](const Entry& a, const Entry& b) {
+                return a.vertex != b.vertex ? a.vertex < b.vertex : a.slot < b.slot;
+            });
     }
 
     uint32_t size() const { return static_cast<uint32_t>(edges_.size()); }
