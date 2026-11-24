@@ -19,6 +19,7 @@
 #include "hgcommon/join_core.hpp"
 #include "ancestry.hpp"
 #include "arena.hpp"
+#include "scratch_alloc.hpp"
 #include "bitset.hpp"
 #include "segmented_array.hpp"
 #include "lock_free_list.hpp"
@@ -869,7 +870,8 @@ void find_delta_matches_indexed(
 // A state's edges in the state's order (slots), the same edges by vertex (each edge once per
 // distinct vertex it holds), and per distinct signature the lhs signatures accepting it
 // (LhsSignatureIndex::accepting, once per signature). One pass over the state's edge set and one
-// sort.
+// sort. The arrays are on the calling thread's scratch arena (worker_scratch(), reset at the end of
+// each job), so a StateEdges lives no longer than the job that builds it.
 class StateEdges {
 public:
     template<typename EdgeAccessor, typename SignatureAccessor>
@@ -881,6 +883,10 @@ public:
         classes_.clear();
         accepted_.clear();
         slots_.assign(64, 0u);
+        const size_t n = state_edges.count();
+        edges_.reserve(n);
+        class_of_.reserve(n);
+        by_vertex_.reserve(2 * n);
         state_edges.for_each([&](EdgeId e) {
             const uint32_t slot = static_cast<uint32_t>(edges_.size());
             edges_.push_back(e);
@@ -917,7 +923,7 @@ private:
     // EdgeSignature::hash(), an entry being class + 1, kept under half full.
     uint32_t class_of(const EdgeSignature& sig, const LhsSignatureIndex& index) {
         if (2 * (classes_.size() + 1) > slots_.size()) {
-            std::vector<uint32_t> old(slots_.size() * 2, 0u);
+            SVec<uint32_t> old(slots_.size() * 2, 0u);
             old.swap(slots_);
             for (const uint32_t entry : old)
                 if (entry != 0) slots_[probe(classes_[entry - 1])] = entry;
@@ -939,12 +945,12 @@ private:
     }
 
     struct Entry { VertexId vertex; uint32_t slot; };
-    std::vector<EdgeId> edges_;
-    std::vector<uint32_t> class_of_;   // per slot
-    std::vector<Entry> by_vertex_;
-    std::vector<EdgeSignature> classes_;
-    std::vector<LhsSignatureIndex::Accepted> accepted_;  // per class
-    std::vector<uint32_t> slots_;
+    SVec<EdgeId> edges_;
+    SVec<uint32_t> class_of_;   // per slot
+    SVec<Entry> by_vertex_;
+    SVec<EdgeSignature> classes_;
+    SVec<LhsSignatureIndex::Accepted> accepted_;  // per class
+    SVec<uint32_t> slots_;
 };
 
 // The (rule, state edge) seeds of a full match, as ascending distinct pair keys in `keys` (cleared
