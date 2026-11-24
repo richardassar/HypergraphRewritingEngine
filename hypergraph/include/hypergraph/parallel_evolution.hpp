@@ -444,8 +444,8 @@ struct HeldMatches {
 struct ScanTaskData {
     StateId state{INVALID_ID};              // State to match in
     uint32_t step{0};                       // Evolution step
-    // Full matching: the state edges seed_pairs lists for the rule, in the step's match
-    // storage.
+    // In the step's match storage. Full matching: the state edges seed_pairs lists for the rule.
+    // Delta matching: the rule's pairs delta_pairs lists, each (produced slot << 8) | position.
     const EdgeId* seeds{nullptr};
     uint32_t num_seeds{0};
     EdgeId produced_edges[MAX_PATTERN_EDGES]{};  // Zero-initialized

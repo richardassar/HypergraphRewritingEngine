@@ -2618,12 +2618,19 @@ void ParallelEvolutionEngine::execute_match_task(
         // Only the matches that use a produced edge are found here. The parent's surviving
         // matches arrive through inherit_from_parent, at the parent's drain.
         if (task_based_matching_) {
-            // One SCAN task per rule with a pair for a produced edge (delta_pairs), in rule order.
+            // One SCAN task per rule with a pair for a produced edge (delta_pairs), in rule order,
+            // seeded with the rule's pairs. The pairs are copied to the step's match storage,
+            // which outlives the state's SCAN tasks (match_arena).
             delta_pairs(delta_index_, s.edges, cands, get_edge, get_signature,
                         ctx.produced_edges, ctx.num_produced, pairs);
-            for (size_t k = 0; k < pairs.size(); ++k) {
-                const uint16_t r = LhsSignatureIndex::key_rule(pairs[k]);
-                if (k > 0 && LhsSignatureIndex::key_rule(pairs[k - 1]) == r) continue;
+            if (pairs.empty()) return;
+            EdgeId* seeds = match_arena(step).template allocate_array<EdgeId>(pairs.size());
+            for (size_t k = 0; k < pairs.size(); ++k)
+                seeds[k] = (LhsSignatureIndex::key_slot(pairs[k]) << 8) |
+                           LhsSignatureIndex::key_pos(pairs[k]);
+            for (size_t b = 0, e = 0; b < pairs.size(); b = e) {
+                const uint16_t r = LhsSignatureIndex::key_rule(pairs[b]);
+                for (e = b + 1; e < pairs.size() && LhsSignatureIndex::key_rule(pairs[e]) == r; ++e) {}
                 ScanTaskData scan_data;
                 scan_data.state = state;
                 scan_data.rule_index = r;
@@ -2633,6 +2640,8 @@ void ParallelEvolutionEngine::execute_match_task(
                 for (uint8_t i = 0; i < ctx.num_produced; ++i) {
                     scan_data.produced_edges[i] = ctx.produced_edges[i];
                 }
+                scan_data.seeds = seeds + b;
+                scan_data.num_seeds = static_cast<uint32_t>(e - b);
                 submit_scan_task(scan_data);
             }
             return;
@@ -2739,62 +2748,50 @@ void ParallelEvolutionEngine::execute_scan_task(const ScanTaskData& data) {
     SVec<MatchRecord> completed;
 
     if (data.is_delta) {
-        // Delta matching: start from produced edges. A stop ends the scan, and the matches
-        // already completed still go to dispatch_expansion, which defers them: complete_match
-        // has claimed them, so a resumed scan would find them claimed and drop them.
-        bool stopped = false;
-        for (uint8_t p = 0; p < data.num_produced && !stopped; ++p) {
-            EdgeId produced = data.produced_edges[p];
-            if (!s.edges.contains(produced)) continue;
-            HG_STAT(match_join_for(data.state)->trace.fetch_or(4u, std::memory_order_relaxed));
+        // Delta matching: data.seeds holds the rule's (produced edge, lhs position) pairs
+        // delta_pairs lists, each (produced slot << 8) | position: the produced edge is in the
+        // state and its signature is accepted at the position. A stop ends the scan, and the
+        // matches already completed still go to dispatch_expansion, which defers them:
+        // complete_match has claimed them, so a resumed scan would find them claimed and drop
+        // them.
+        for (uint32_t k = 0; k < data.num_seeds; ++k) {
+            if (should_stop_.load(std::memory_order_relaxed)) break;
+            const EdgeId produced = data.produced_edges[data.seeds[k] >> 8];
+            const uint8_t pos = static_cast<uint8_t>(data.seeds[k] & 0xFFu);
+            HG_STAT(match_join_for(data.state)->trace.fetch_or(4u | 8u, std::memory_order_relaxed));
+            const PatternEdge& pattern_edge = rule.lhs[pos];
+            const auto& edge = get_edge(produced);
 
-            // Try this produced edge at each pattern position
-            for (uint8_t pos = 0; pos < rule.num_lhs_edges; ++pos) {
-                if (should_stop_.load(std::memory_order_relaxed)) {
-                    stopped = true;
-                    break;
-                }
+            const VariableBinding unbound;
+            const uint8_t omask =
+                rule.und.undirected
+                    ? hgcommon::edge_orientation_mask(true, edge.vertices, edge.arity,
+                                                      pattern_edge.vars, pattern_edge.arity,
+                                                      unbound.bindings, unbound.bound_mask)
+                    : uint8_t(1);
+            for (uint8_t orient = 0; orient < 2; ++orient) {
+                if (!((omask >> orient) & 1u)) continue;
+                VariableBinding binding;
+                if (!validate_candidate(edge.vertices, edge.arity, pattern_edge, binding, orient))
+                    continue;
+                HG_STAT(match_join_for(data.state)->trace.fetch_or(16u, std::memory_order_relaxed));
 
-                const PatternEdge& pattern_edge = rule.lhs[pos];
-                const auto& edge = get_edge(produced);
+                ExpandTaskData expand_data;
+                expand_data.state = data.state;
+                expand_data.rule_index = data.rule_index;
+                expand_data.num_pattern_edges = rule.num_lhs_edges;
+                expand_data.matched_edges[0] = produced;
+                expand_data.match_order[0] =
+                    static_cast<uint8_t>(pos | (orient ? kTaskReversed : 0u));
+                expand_data.num_matched = 1;
+                expand_data.binding = binding;
+                expand_data.step = data.step;
 
-                // Check signature compatibility
-                const EdgeSignature& data_sig = get_signature(produced);
-                if (!signature_compatible(data_sig, rule.lhs_sig[pos])) continue;
-                HG_STAT(match_join_for(data.state)->trace.fetch_or(8u, std::memory_order_relaxed));
-
-                const VariableBinding unbound;
-                const uint8_t omask =
-                    rule.und.undirected
-                        ? hgcommon::edge_orientation_mask(true, edge.vertices, edge.arity,
-                                                          pattern_edge.vars, pattern_edge.arity,
-                                                          unbound.bindings, unbound.bound_mask)
-                        : uint8_t(1);
-                for (uint8_t orient = 0; orient < 2; ++orient) {
-                    if (!((omask >> orient) & 1u)) continue;
-                    VariableBinding binding;
-                    if (!validate_candidate(edge.vertices, edge.arity, pattern_edge, binding,
-                                            orient))
-                        continue;
-                    HG_STAT(match_join_for(data.state)->trace.fetch_or(16u, std::memory_order_relaxed));
-
-                    ExpandTaskData expand_data;
-                    expand_data.state = data.state;
-                    expand_data.rule_index = data.rule_index;
-                    expand_data.num_pattern_edges = rule.num_lhs_edges;
-                    expand_data.matched_edges[0] = produced;
-                    expand_data.match_order[0] =
-                        static_cast<uint8_t>(pos | (orient ? kTaskReversed : 0u));
-                    expand_data.num_matched = 1;
-                    expand_data.binding = binding;
-                    expand_data.step = data.step;
-
-                    if (rule.num_lhs_edges == 1) {
-                        MatchRecord m;
-                        if (complete_match(expand_data, m)) completed.push_back(m);
-                    } else {
-                        submit_expand_task(expand_data);
-                    }
+                if (rule.num_lhs_edges == 1) {
+                    MatchRecord m;
+                    if (complete_match(expand_data, m)) completed.push_back(m);
+                } else {
+                    submit_expand_task(expand_data);
                 }
             }
         }
