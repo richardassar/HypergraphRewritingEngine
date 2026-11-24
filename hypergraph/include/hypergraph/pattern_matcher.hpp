@@ -10,6 +10,7 @@
 #include <functional>
 #include <array>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "types.hpp"
@@ -580,6 +581,7 @@ public:
         feature_keys_.clear();
         feature_begin_.clear();
         feature_pairs_.clear();
+        feature_count_.clear();
         position_mask_.clear();
 
         // The distinct signatures of every lhs position, by (arity, pattern), and the number of
@@ -654,6 +656,9 @@ public:
             feature_pairs_.push_back(features[i].pair);
         }
         feature_begin_.push_back(static_cast<uint32_t>(feature_pairs_.size()));
+        feature_count_.assign(sigs_.size() * MAX_ARITY, 0u);
+        for (const uint64_t key : feature_keys_)
+            ++feature_count_[(key >> 40) * MAX_ARITY + ((key >> 8) & 0xFFu)];
     }
 
     size_t num_rules() const { return num_rules_; }
@@ -676,7 +681,10 @@ public:
     // Appends pair_key(rule, slot, pos) for the pairs whose lhs signature accepts edge `self`
     // (vertices `verts`, signature data_sig, accepted by `acc`) and whose neighbour feature some
     // state edge at its vertices meets. edges_at(v, f) calls f(edge id, const Edge&, signature,
-    // const Accepted&) for every state edge holding v. A pair can be appended more than once.
+    // accepted) for the state edges holding v, `accepted()` returning that edge's
+    // const Accepted&, and stops when f returns true. f returns true once every feature of the
+    // accepting signatures at that position is met. Each feature appends its pairs once per
+    // position; a pair met by several features or positions is appended once for each.
     template<typename KeyVec, typename EdgesAt>
     void append_pairs(EdgeId self, const VertexId* verts, const EdgeSignature& data_sig,
                       const Accepted& acc, uint32_t slot, EdgesAt&& edges_at, KeyVec& keys) const {
@@ -696,27 +704,58 @@ public:
         for (uint8_t i = 0; i < data_sig.arity && positions != 0; ++i) {
             if (!((positions >> i) & 1u)) continue;
             const VertexId v = verts[i];
+            // The features (a, i, b, j) of the accepting signatures a not yet met at v.
+            uint32_t remaining = 0;
+            for (uint32_t n = 0; n < acc.count; ++n)
+                remaining += feature_count_[size_t{acc.ids[n]} * MAX_ARITY + i];
+            // The features met so far: kMetInline in place, the rest on the scratch arena.
+            uint32_t met[kMetInline];
+            uint32_t num_met = 0;
+            std::optional<ScratchIdSet> met_more;
+            auto first_meeting = [&](uint32_t f) -> bool {
+                if (met_more) return met_more->insert(f);
+                for (uint32_t k = 0; k < num_met; ++k)
+                    if (met[k] == f) return false;
+                if (num_met < kMetInline) {
+                    met[num_met++] = f;
+                    return true;
+                }
+                met_more.emplace(4 * kMetInline);
+                for (uint32_t k = 0; k < num_met; ++k) met_more->insert(met[k]);
+                return met_more->insert(f);
+            };
+            auto meet = [&](uint32_t f) {
+                if (!first_meeting(f)) return;
+                --remaining;
+                for (uint32_t p = feature_begin_[f]; p < feature_begin_[f + 1]; ++p)
+                    push(feature_pairs_[p], slot, keys);
+            };
             edges_at(v, [&](EdgeId e, const auto& edge, const EdgeSignature& sig,
-                            const Accepted& b_acc) {
-                if (e == self) return;
+                            auto&& accepted) -> bool {
+                if (e == self) return false;
+                const Accepted& b_acc = accepted();
                 for (uint8_t j = 0; j < edge.arity; ++j) {
                     if (edge.vertices[j] != v) continue;
                     for (uint32_t n = 0; n < acc.count; ++n) {
                         const uint32_t a = acc.ids[n];
                         if (!((position_mask_[a] >> i) & 1u)) continue;
                         if (b_acc.count > kMaxAccepted) {
-                            append_features_where(a, i, j, sig, slot, keys);
+                            features_where(a, i, j, sig, meet);
                             continue;
                         }
-                        for (uint32_t m = 0; m < b_acc.count; ++m)
-                            append_feature(feature_key(a, i, b_acc.ids[m], j), slot, keys);
+                        for (uint32_t m = 0; m < b_acc.count; ++m) {
+                            const uint32_t f = find_feature(feature_key(a, i, b_acc.ids[m], j));
+                            if (f != kNoFeature) meet(f);
+                        }
                     }
                 }
+                return remaining == 0;
             });
         }
     }
 
 private:
+    static constexpr uint32_t kMetInline = 16;
 
     static bool less(const EdgeSignature& a, const EdgeSignature& b) {
         if (a.arity != b.arity) return a.arity < b.arity;
@@ -750,13 +789,12 @@ private:
     void append_plain(uint32_t s, uint32_t slot, KeyVec& keys) const {
         for (uint32_t i = plain_begin_[s]; i < plain_begin_[s + 1]; ++i) push(plain_pairs_[i], slot, keys);
     }
-    template<typename KeyVec>
-    void append_feature(uint64_t key, uint32_t slot, KeyVec& keys) const {
+    // The index of feature `key` in feature_keys_, or kNoFeature.
+    static constexpr uint32_t kNoFeature = UINT32_MAX;
+    uint32_t find_feature(uint64_t key) const {
         const auto it = std::lower_bound(feature_keys_.begin(), feature_keys_.end(), key);
-        if (it == feature_keys_.end() || *it != key) return;
-        const size_t f = static_cast<size_t>(it - feature_keys_.begin());
-        for (uint32_t i = feature_begin_[f]; i < feature_begin_[f + 1]; ++i)
-            push(feature_pairs_[i], slot, keys);
+        if (it == feature_keys_.end() || *it != key) return kNoFeature;
+        return static_cast<uint32_t>(it - feature_keys_.begin());
     }
     // Every filtered pair of signature s, unfiltered: the features of s are a run of keys.
     template<typename KeyVec>
@@ -768,17 +806,14 @@ private:
                 push(feature_pairs_[i], slot, keys);
         }
     }
-    // The pairs of the features (a, i, b, j) whose b accepts neighbour signature `sig`.
-    template<typename KeyVec>
-    void append_features_where(uint32_t a, uint8_t i, uint8_t j, const EdgeSignature& sig,
-                               uint32_t slot, KeyVec& keys) const {
+    // f(feature index) for the features (a, i, b, j) whose b accepts neighbour signature `sig`.
+    template<typename F>
+    void features_where(uint32_t a, uint8_t i, uint8_t j, const EdgeSignature& sig, F&& f) const {
         auto it = std::lower_bound(feature_keys_.begin(), feature_keys_.end(), uint64_t{a} << 40);
         for (; it != feature_keys_.end() && (*it >> 40) == a; ++it) {
             if (((*it >> 8) & 0xFFu) != i || (*it & 0xFFu) != j) continue;
             if (!signature_compatible(sig, sigs_[(*it >> 16) & 0xFFFFFFu])) continue;
-            const size_t f = static_cast<size_t>(it - feature_keys_.begin());
-            for (uint32_t p = feature_begin_[f]; p < feature_begin_[f + 1]; ++p)
-                push(feature_pairs_[p], slot, keys);
+            f(static_cast<uint32_t>(it - feature_keys_.begin()));
         }
     }
 
@@ -791,6 +826,8 @@ private:
     std::vector<uint32_t> feature_begin_;  // feature_keys_.size() + 1 offsets into feature_pairs_
     std::vector<uint32_t> feature_pairs_;  // rule << 8 | position, ascending per feature
     std::vector<uint32_t> position_mask_;  // per signature: the anchor positions i of its features
+    std::vector<uint32_t> feature_count_;  // per signature a and position i (a * MAX_ARITY + i):
+                                           // the number of features (a, i, b, j)
 };
 
 // =============================================================================
@@ -815,10 +852,12 @@ void delta_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges
         index.append_pairs(
             e, get_edge(e).vertices, sig, acc, p,
             [&](VertexId v, auto&& f) {
-                candidates.for_each_edge_at(v, [&](EdgeId x, const auto& edge) {
+                candidates.for_each_edge_at(v, [&](EdgeId x, const auto& edge) -> bool {
                     const EdgeSignature& x_sig = get_signature(x);
-                    index.accepting(x_sig, neighbour);
-                    f(x, edge, x_sig, neighbour);
+                    return f(x, edge, x_sig, [&]() -> const LhsSignatureIndex::Accepted& {
+                        index.accepting(x_sig, neighbour);
+                        return neighbour;
+                    });
                 });
             },
             keys);
@@ -910,12 +949,13 @@ public:
         return accepted_[class_of_[slot]];
     }
 
-    // f(slot) for every edge of the state holding v, in slot order.
+    // f(slot) for every edge of the state holding v, in slot order, until f returns true.
     template<typename F>
     void for_each_slot_at(VertexId v, F&& f) const {
         auto it = std::lower_bound(by_vertex_.begin(), by_vertex_.end(), v,
                                    [](const Entry& a, VertexId x) { return a.vertex < x; });
-        for (; it != by_vertex_.end() && it->vertex == v; ++it) f(it->slot);
+        for (; it != by_vertex_.end() && it->vertex == v; ++it)
+            if (f(it->slot)) return;
     }
 
 private:
@@ -968,8 +1008,9 @@ void seed_pairs(const LhsSignatureIndex& index, const SparseBitset& state_edges,
         index.append_pairs(
             e, get_edge(e).vertices, edges.signature(s), edges.accepted(s), s,
             [&](VertexId v, auto&& f) {
-                edges.for_each_slot_at(v, [&](uint32_t t) {
-                    f(edges.edge(t), get_edge(edges.edge(t)), edges.signature(t), edges.accepted(t));
+                edges.for_each_slot_at(v, [&](uint32_t t) -> bool {
+                    return f(edges.edge(t), get_edge(edges.edge(t)), edges.signature(t),
+                             [&]() -> const LhsSignatureIndex::Accepted& { return edges.accepted(t); });
                 });
             },
             keys);

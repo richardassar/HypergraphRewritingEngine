@@ -12,6 +12,7 @@
 #include "hgcommon/namespace.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 #include "types.hpp"
 #include "signature.hpp"
@@ -30,12 +31,22 @@ struct AncestryCandidates {
     // chain's length.
     const std::vector<std::vector<EdgeId>>* flat = nullptr;
 
-    // Edges of the state containing `v`, each once, with the edge record.
+    // Edges of the state containing `v`, each once, with the edge record. A visitor returning
+    // bool ends the walk when it returns true.
     template <typename F>
     void for_each_edge_at(VertexId v, F&& visit) const {
+        auto offer = [&](EdgeId e) -> bool {
+            if constexpr (std::is_same_v<decltype(visit(e, hg->get_edge(e))), bool>) {
+                return visit(e, hg->get_edge(e));
+            } else {
+                visit(e, hg->get_edge(e));
+                return false;
+            }
+        };
         if (flat) {
             if (v < flat->size())
-                for (EdgeId e : (*flat)[v]) visit(e, hg->get_edge(e));
+                for (EdgeId e : (*flat)[v])
+                    if (offer(e)) return;
             return;
         }
         for (StateId s = state; s != INVALID_ID;) {
@@ -45,7 +56,7 @@ struct AncestryCandidates {
             const RootVertexEntry* it = std::lower_bound(
                 b, e, v, [](const RootVertexEntry& a, VertexId x) { return a.vertex < x; });
             for (; it != e && it->vertex == v; ++it)
-                if (edges->contains(it->edge)) visit(it->edge, hg->get_edge(it->edge));
+                if (edges->contains(it->edge) && offer(it->edge)) return;
             s = st.parent_state;
         }
     }
