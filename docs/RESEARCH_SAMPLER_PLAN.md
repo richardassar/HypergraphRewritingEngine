@@ -21,8 +21,19 @@ emergent_spacetime experiments 033 to 039 (plans/continuum_derivation/STRUCTURAL
 3. Readings of the live state at given times without returning the history: the state's edge list, or computed readings, written at chosen steps (a lossless form of the event stream). Gate: equal to the state rebuilt from the events.
 4. Readings computed in the engine: pair-graph degree and clustering, common neighbours and 3-step walks per pair, hop distances from sample vertices, ball growth (the engine has "VolumeGrowth" and vertex curvature already). Gate: equal to the emergent_spacetime readings on the same states.
 5. Initial-state builders the research uses, if Richard wants them in the engine: geometric graphs and 3-hypergraphs of a metric (torus, 3-sphere, diag(1, 1, G(x)), Brill-Lindquist density). Gate: equal counts to the research's builders.
-6. GPU path for 1 to 3 once the CPU path passes.
+6. Cyclic left-hand sides. The research's witnessed rules have cyclic left-hand sides (x - (u,w) - y - (a,b) - x);
+   the engine warns that its binary join plan does not meet the AGM bound on them. Measured (emergent_spacetime 039,
+   busy machine): 200 events take 0.2 s at 1,036 hyperedges and 1.7 s at 2,514; 5,000 events at 11,183 do not finish
+   in 250 s. Item: a worst-case-optimal join (generic join over the pattern's vertices). Gate: the same matches as
+   the binary plan on the existing matcher tests; cost on the triangle pattern within a constant of N^1.5.
+7. A draw without the match set. Under mass action a rule's rate is its match count; a site with W witnesses has
+   W matches (times vertex orders), all materialised today. Item: a draw by proposal and rejection (a partial
+   match sampled uniformly, accepted with the number of its completions over a cap), giving the same distribution
+   as the uniform draw over all matches. Gate: chi-square against the materialised draw on small states.
+8. GPU path for 1 to 3 once the CPU path passes.
 
 ## Order and status
 
-First the exclusive timing of what exists (q job 7129), then 2 and 1, then 3, 4, 5, 6. State: nothing built.
+Timing of what exists: q jobs 7129 (done: 20,000 plain-flip events in 0.2 s to 4.9 s from 11k to 1.12M
+hyperedges) and 7159. Then 6 and 7 (they decide whether the witnessed rules run in the engine), 2 and 1, then
+3, 4, 5, 8. State: nothing built.
