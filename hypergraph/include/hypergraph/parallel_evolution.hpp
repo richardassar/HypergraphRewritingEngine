@@ -1,6 +1,7 @@
 #pragma once
 #include "hgcommon/core.hpp"
 #include "hgcommon/cache_line.hpp"
+#include "hgcommon/epoch_cell.hpp"
 #include "hgcommon/namespace.hpp"
 #include "hgcommon/tuning.hpp"
 
@@ -1111,8 +1112,7 @@ private:
     struct DepthExtra {
         LockFreeList<RankedMatch> candidates;
         LockFreeList<OrderBlock> blocks;
-        std::atomic<MatchEpoch*> epoch{nullptr};
-        ~DepthExtra() { delete epoch.load(std::memory_order_acquire); }
+        hgcommon::EpochCell<MatchEpoch> epoch;
     };
     hgcommon::DepthJoinT<hgcommon::GrowingDepthSlots<DepthExtra>> depth_join_;
     // Set at evolve() when no continuation is recorded, matches are not forwarded (a forwarded

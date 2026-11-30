@@ -1596,7 +1596,9 @@ void ParallelEvolutionEngine::drop_blocks(DepthExtra& x) {
 
 void ParallelEvolutionEngine::depth_settled(uint32_t depth) {
     // Step depth - 1's tasks and its selection's rewrites have all finished (see MatchEpoch).
-    if (match_epochs_on_ && depth >= 1) retire_match_epoch(depth - 1);
+    uint32_t retired = 0;
+    if (match_epochs_on_ && hgcommon::epoch_step_retired_at(depth, retired))
+        retire_match_epoch(retired);
     if (max_states_per_step_ != 0 && depth + 1 < depth_join_.depths() &&
         depth_join_.arrived(depth)) {
         // Runs on step depth + 1's hold, pushed when the first task arrived at this depth, and
@@ -1963,12 +1965,9 @@ ParallelEvolutionEngine::MatchEpoch* ParallelEvolutionEngine::match_epoch(uint32
     if (!match_epochs_on_) return nullptr;
     DepthExtra* x = depth_join_.storage().find_extra(step);
     if (!x) return nullptr;
-    MatchEpoch* e = x->epoch.load(std::memory_order_acquire);
-    if (e) return e;
-    // First use of step `step`: install one, and a thread that loses deletes its own.
-    auto* fresh = new MatchEpoch();
-    if (x->epoch.compare_exchange_strong(e, fresh, std::memory_order_acq_rel,
-                                         std::memory_order_acquire)) {
+    [[maybe_unused]] bool created = false;
+    MatchEpoch* e = x->epoch.get(&created);
+    if (created) {
         HG_STAT(match_epochs_created_.fetch_add(1, std::memory_order_relaxed));
         HG_STAT({
             const size_t live = match_epochs_live_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1977,9 +1976,7 @@ ParallelEvolutionEngine::MatchEpoch* ParallelEvolutionEngine::match_epoch(uint32
                    !match_epochs_live_max_.compare_exchange_weak(seen, live,
                                                                  std::memory_order_relaxed)) {}
         });
-        return fresh;
     }
-    delete fresh;
     return e;
 }
 
@@ -2003,9 +2000,7 @@ void ParallelEvolutionEngine::retire_match_epoch(uint32_t step) {
 bool ParallelEvolutionEngine::drop_match_epoch(DepthExtra& x) {
     x.candidates.reset();
     drop_blocks(x);
-    MatchEpoch* e = x.epoch.exchange(nullptr, std::memory_order_acq_rel);
-    if (!e) return false;
-    delete e;
+    if (!x.epoch.drop()) return false;
     HG_STAT(match_epochs_live_.fetch_sub(1, std::memory_order_relaxed));
     return true;
 }

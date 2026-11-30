@@ -5,7 +5,7 @@ Scope: every atomic operation, fence and cross-thread plain-field publication in
 the device side is GPUMC's, under `verification/gpumc`). The inventory was taken by reading the
 source at commit 70c5d508: 837 atomic access points and 39 plain-field publication pairs, grouped
 below into the protocols they implement. `paclet_source/` adds 6 points (P40, P41 and the
-device try-lock below) and `hgcommon/fan_in.hpp` 2 (P40). A point counts as reached when a harness calls the
+device try-lock below) and `hgcommon/fan_in.hpp` 2 (P40), `hgcommon/epoch_cell.hpp` 3 (P42). A point counts as reached when a harness calls the
 engine code that contains it; reach was traced per protocol from each harness's calls, not per
 instruction by an instrument, and rows marked (inferred) were traced through the composed
 engine's call graph without a run that names the site.
@@ -51,7 +51,8 @@ harness. The park protocol is checked on its spin backend, which waits on the sa
 | P12 SegmentedArray segment creation and publication, and the look-ahead election (`ahead_` exchange, 813f22c8) | 6 | segmented_array_published_read (3; index 1 of a two-element segment elects the creation of segment 1, one candidate), causal_in_edge_order (2), engine_* (inferred). The scattered trigger (`set_scattered`, b591bd1d) is set by no harness; it moves only the index that triggers the election |
 | P13 arena: cursor, shared bump, block chain, construction fences | 49 | arena_cursor_vs_shared_disjoint (2), arena_high_water_max (2), arena_worker_index_exclusive (2), engine_* |
 | P14 arena block pool (tagged Treiber stack) | 10 | block_pool_exactly_once (2) and block_pool_pop_fit (2; `pool_core_pop_fit`, the class search that holds several nodes) on `hgcommon/pool_core.hpp`; the engine's instance is `!HG_VERIFICATION` |
-| P18 DepthJoin settle cascade and report baton | 25 | depth_report_order (2) |
+| P18 DepthJoin settle cascade and report baton | 25 | depth_report_order (2), epoch_cell_retire (4, `GrowingDepthSlots`) |
+| P42 match epochs (`hgcommon::EpochCell`: install by compare-and-swap, drop by exchange; `epoch_step_retired_at`) | 3 | epoch_cell_retire (4) |
 | P19 explore depth relax and child registration | 3 | depth_relax_child_registration (2) |
 | P20 dedup claim | 2 | claim_match_rendezvous (2) |
 | P21 MatchJoin drain and child inheritance | 19 | child_inheritance_rendezvous (2), spine_min_rank (3; the `pushed`/`completed` counters) |

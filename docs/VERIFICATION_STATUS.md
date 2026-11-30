@@ -85,6 +85,7 @@ and K are in "Weak CAS bounds" below.
 | frame publication | `frame_publication_is_atomic` (2) |
 | causal in-edge registration | `causal_in_edge_order` (2) |
 | depth join report order | `depth_report_order` (2) |
+| match epochs (`hgcommon/epoch_cell.hpp` over the depth join) | `epoch_cell_retire` (4) |
 | explore depth relaxation | `depth_relax_child_registration` (2) |
 | match dedup claim | `claim_match_rendezvous` (2) |
 | child inheritance | `child_inheritance_rendezvous` (2) |
