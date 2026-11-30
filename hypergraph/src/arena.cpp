@@ -291,25 +291,24 @@ ConcurrentHeterogeneousArena::Block::create(size_t data_capacity) {
     // giving up at the first block too small mapped 120 fresh 4-8 MB blocks while 93 of the
     // class's pooled blocks were too small, and the resident set grew 0.8 to 1.1 GB; searching
     // the class, 380-390 MB after the third run.
+    // The search is hgcommon::pool_core_pop_fit, with the set-aside blocks chained through
+    // Block::next (verification/genmc/block_pool_pop_fit.cpp).
     {
         BlockPoolOps ops{g_block_pool[pool_class_of(map_len)]};
-        Block* short_blocks = nullptr;
-        auto give_back_short = [&] {
-            while (short_blocks) {
-                Block* s = short_blocks;
-                short_blocks = s->next;
-                s->next = nullptr;
-                hgcommon::pool_core_push(ops, reinterpret_cast<uint64_t>(s));
-            }
-        };
-        while (uint64_t node = hgcommon::pool_core_pop(ops)) {
+        const uint64_t node = hgcommon::pool_core_pop_fit(
+            ops,
+            [&](uint64_t n) { return reinterpret_cast<Block*>(n)->capacity >= data_capacity; },
+            [](uint64_t n, uint64_t next) {
+                reinterpret_cast<Block*>(n)->next = reinterpret_cast<Block*>(next);
+            },
+            [](uint64_t n) {
+                Block* b = reinterpret_cast<Block*>(n);
+                Block* next = b->next;
+                b->next = nullptr;
+                return reinterpret_cast<uint64_t>(next);
+            });
+        if (node) {
             Block* b = reinterpret_cast<Block*>(node);
-            if (b->capacity < data_capacity) {
-                b->next = short_blocks;
-                short_blocks = b;
-                continue;
-            }
-            give_back_short();
             ops.link_store(node, 0);
             b->next = nullptr;
             b->offset.store(0, std::memory_order_relaxed);
@@ -317,7 +316,6 @@ ConcurrentHeterogeneousArena::Block::create(size_t data_capacity) {
             note_block_grab(g_arena_block_bytes, g_arena_block_bytes_high_water, sizeof(Block) + b->capacity);
             return b;
         }
-        give_back_short();
     }
     // The block's bytes are counted before the map, so threads mapping at once cannot together
     // pass the limit.

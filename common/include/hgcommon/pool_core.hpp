@@ -49,5 +49,30 @@ HG_HD inline uint64_t pool_core_pop(Ops& ops) {
     return 0;
 }
 
+// The first node that `fits(node)` accepts, or 0 when the list empties before one does. The
+// nodes popped before it are held by this thread, chained through a link the caller keeps apart
+// from the pool's (`aside_set(node, next)` stores it, `aside_take(node)` returns it and clears
+// it), and are pushed back before the return.
+template <class Ops, class Fits, class AsideSet, class AsideTake>
+HG_HD inline uint64_t pool_core_pop_fit(Ops& ops, Fits fits, AsideSet aside_set,
+                                        AsideTake aside_take) {
+    uint64_t held = 0;
+    uint64_t found = 0;
+    while (uint64_t node = pool_core_pop(ops)) {
+        if (fits(node)) { found = node; break; }
+        aside_set(node, held);
+        held = node;
+    }
+#if defined(HG_CALIBRATE_POP_FIT_DROP_ASIDE)
+    if (found) return found;   // calibration: the held nodes are never pushed back
+#endif
+    while (held) {
+        const uint64_t node = held;
+        held = aside_take(node);
+        pool_core_push(ops, node);
+    }
+    return found;
+}
+
 }  // namespace common
 }  // namespace HG_NAMESPACE
