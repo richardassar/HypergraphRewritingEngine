@@ -53,6 +53,7 @@ harness. The park protocol is checked on its spin backend, which waits on the sa
 | P14 arena block pool (tagged Treiber stack) | 10 | block_pool_exactly_once (2) and block_pool_pop_fit (2; `pool_core_pop_fit`, the class search that holds several nodes) on `hgcommon/pool_core.hpp`; the engine's instance is `!HG_VERIFICATION` |
 | P18 DepthJoin settle cascade and report baton | 25 | depth_report_order (2), epoch_cell_retire (4, `GrowingDepthSlots`) |
 | P42 match epochs (`hgcommon::EpochCell`: install by compare-and-swap, drop by exchange; `epoch_step_retired_at`) | 3 | epoch_cell_retire (4) |
+| P43 class invariant record (`publish_once`: map claim of an empty cell, record published by compare-and-swap, `fill_pending` readers) | 4 | state_invariants_fill_once (2) |
 | P19 explore depth relax and child registration | 3 | depth_relax_child_registration (2) |
 | P20 dedup claim | 2 | claim_match_rendezvous (2) |
 | P21 MatchJoin drain and child inheritance | 19 | child_inheritance_rendezvous (2), spine_min_rank (3; the `pushed`/`completed` counters) |

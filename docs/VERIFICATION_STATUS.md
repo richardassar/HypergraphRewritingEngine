@@ -86,6 +86,7 @@ and K are in "Weak CAS bounds" below.
 | causal in-edge registration | `causal_in_edge_order` (2) |
 | depth join report order | `depth_report_order` (2) |
 | match epochs (`hgcommon/epoch_cell.hpp` over the depth join) | `epoch_cell_retire` (4) |
+| class invariant record publication (`hypergraph/publish_once.hpp`) | `state_invariants_fill_once` (2) |
 | explore depth relaxation | `depth_relax_child_registration` (2) |
 | match dedup claim | `claim_match_rendezvous` (2) |
 | child inheritance | `child_inheritance_rendezvous` (2) |
@@ -154,6 +155,7 @@ K > 0 means the verdict is bounded at that N or M and is not exhaustive. Every l
 | `quotient_mass_match_rendezvous` | N = 1 | 13,220,608 | 12,740,467 | 19,616 |
 | `quotient_instance_match_rendezvous` | N = 1 | 5,958,272 | 571,074 | 663,552 |
 | `arena_cursor_vs_shared_disjoint` | N = 1 | 1,408 | 953 | 128 |
+| `state_invariants_fill_once` | M = 1, setup exempt | 26,732 | 420 | 8,229 |
 | `engine_construct` | M = 1 | 60,112 | 561 | 1,768 |
 | `engine_rule` | M = 1 | running | running | 1,768 |
 | `causal_in_edge_order` | M = 1 | running | running | running |

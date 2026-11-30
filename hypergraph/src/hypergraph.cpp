@@ -6,6 +6,7 @@
 #include "hgcommon/content_core.hpp"   // content_hash_of
 #include "hgcommon/phase_timing.hpp"
 #include "hgcommon/portable_intrinsics.hpp"   // atomic_raise
+#include "hypergraph/publish_once.hpp"
 #include "hgcommon/namespace.hpp"
 // hypergraph.cpp - Implementation of Hypergraph class non-template methods
 
@@ -956,38 +957,15 @@ const hgcommon::StateInvariantRecord* Hypergraph::record_state_invariants(
     StateId sid, uint64_t hash, const std::vector<uint32_t>* form, bool fill_pending) {
     // One worker claims the hash and fills the cell; the others return without waiting, unless
     // `fill_pending`, when they fill it as well and the first record published stays.
-    const uint64_t key = hgcommon::avoid_reserved_keys(hash);
-    const hgcommon::StateInvariantRecord** cell = nullptr;
-    if (auto found = state_invariants_.lookup(key)) {
-        cell = *found;
-        const auto* have = hgcommon::atomic_ref<const hgcommon::StateInvariantRecord*>(*cell)
-                               .load(std::memory_order_acquire);
-        if (have || !fill_pending) return have;
-    } else {
-        cell = static_cast<const hgcommon::StateInvariantRecord**>(
-            arena_.allocate_raw(sizeof(void*), alignof(void*)));
-        *cell = nullptr;
-        auto claimed = state_invariants_.insert_if_absent(key, cell);
-        if (!claimed.second) {
-            if (!fill_pending) return nullptr;
-            cell = claimed.first;
-            if (const auto* have =
-                    hgcommon::atomic_ref<const hgcommon::StateInvariantRecord*>(*cell).load(
-                        std::memory_order_acquire))
-                return have;
-        }
-    }
-    HG_THREAD_LOCAL(std::vector<uint32_t>, own_form);
-    if (!form) {
-        compute_canonical_hash(states_[sid].edges, &own_form);
-        form = &own_form;
-    }
-    const hgcommon::StateInvariantRecord* rec = invariant_record_of_form(*form);
-    const hgcommon::StateInvariantRecord* expected = nullptr;
-    if (hgcommon::atomic_ref<const hgcommon::StateInvariantRecord*>(*cell).compare_exchange_strong(
-            expected, rec, std::memory_order_acq_rel, std::memory_order_acquire))
-        return rec;
-    return expected;
+    return publish_once<hgcommon::StateInvariantRecord>(
+        state_invariants_, arena_, hgcommon::avoid_reserved_keys(hash), fill_pending, [&] {
+            HG_THREAD_LOCAL(std::vector<uint32_t>, own_form);
+            if (!form) {
+                compute_canonical_hash(states_[sid].edges, &own_form);
+                form = &own_form;
+            }
+            return invariant_record_of_form(*form);
+        });
 }
 
 const hgcommon::StateInvariantRecord* Hypergraph::invariant_record_of_form(
