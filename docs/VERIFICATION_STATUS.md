@@ -77,7 +77,7 @@ and K are in "Weak CAS bounds" below.
 | job slot pool registry claim | `job_slot_pool_trim_claim` (2) |
 | ConcurrentMap | `concurrent_map_agreement` (2), `concurrent_map_resize` (2), `concurrent_map_repeated_offer` (2), `concurrent_map_double_growth_2t` (2), `concurrent_map_double_growth_3t` (3, SC, 4 context switches), `map_lookup_during_growth` (2), `map_lookup_during_double_growth` (3), `map_insert_existing_during_double_growth` (2) |
 | ConcurrentKeySet | `key_set_exactly_once` (2), `key_set_exactly_once_3t` (3, SC, 1 context switch), `key_set_enumeration` (2), `key_set_contains_during_growth` (2), `key_set_contains_during_double_growth` (3), `key_set_distinct_keys_across_growth` (2), `key_set_insert_existing_during_double_growth` (3) |
-| LockFreeList | `lock_free_list_completeness` (2), `lock_free_list_pairs_meet_once` (2), `lock_free_list_three_meet_once` (3) |
+| LockFreeList | `lock_free_list_completeness` (2), `lock_free_list_pairs_meet_once` (2), `lock_free_list_three_meet_once` (3), `lock_free_list_since_once` (3) |
 | branchial pair recording | `branchial_pair_once` (2) |
 | SegmentedArray publication | `segmented_array_published_read` (3) |
 | arena | `arena_cursor_vs_shared_disjoint` (2), `arena_high_water_max` (2), `arena_worker_index_exclusive` (2), `block_pool_exactly_once` (2), `block_pool_pop_fit` (2) |
@@ -144,6 +144,7 @@ K > 0 means the verdict is bounded at that N or M and is not exhaustive. Every l
 | `lock_free_list_completeness` | N = 1 | 6,248 | 4,420 | 184 |
 | `lock_free_list_pairs_meet_once` | N = 1 | 44 | 30 | 8 |
 | `lock_free_list_three_meet_once` | N = 1 | 4,848 | 3,341 | 288 |
+| `lock_free_list_since_once` | N = 1 | 264 | 30 | 48 |
 | `job_system_error_wait` | N = 1 | 2,792 | 387 | 349 |
 | `block_pool_exactly_once` | N = 1 | 363,984 | 259,015 | 1,126 |
 | `block_pool_pop_fit` | N = 1 | 50,352 | 36,711 | 168 |

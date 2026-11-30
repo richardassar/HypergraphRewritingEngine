@@ -130,8 +130,14 @@ public:
     // `since` is on the chain from any later head.
     template<typename F>
     const Node* for_each_since(const Node* since, F&& f) const {
+#if defined(HG_CALIBRATE_LIST_SINCE_RELAXED)
+        // Model-checker calibration: the head read without acquire, so a node's value can be
+        // read before its push is visible.
+        const Node* head = head_.load(std::memory_order_relaxed);
+#else
         const Node* head = head_.load(std::memory_order_acquire);
         std::atomic_thread_fence(std::memory_order_acquire);
+#endif
         for (const Node* n = head; n != since; n = n->prev) f(n->value);
         return head;
     }
