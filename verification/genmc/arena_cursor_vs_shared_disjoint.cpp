@@ -28,10 +28,10 @@
 // disjoint. Each thread also WRITES its own byte into what it is given and reads it back, so an
 // overlap is additionally a data race on those bytes.
 //
-// WHAT IS BOUNDED. Every weak compare-exchange on the path (the shared claim, grab_block's head_
-// CAS and note_block_grab's two high-water loops per block) has its spurious failures explored,
-// at most one in a row per thread and address (GENMC-ARGS). The high-water loop is checked
-// alone by arena_high_water_max.
+// WHAT IS BOUNDED. Every weak compare-exchange on the path (the shared claim and grab_block's
+// head_ CAS) has its spurious failures explored, at most one in a row per thread and address
+// (GENMC-ARGS). note_block_grab's high-water raise is one atomic max (hgcommon::atomic_raise),
+// checked alone by arena_high_water_max.
 //
 // CALIBRATION. Publishing head_ rather than the block the call created --
 //     current_block_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
@@ -39,7 +39,7 @@
 // overlap.
 //
 // GENMC-ARGS: --disable-estimation --weak-cas-spurious-bound=1
-// GENMC-BOUND: weak CAS spurious-failure bound 1: 406,912 complete executions, K = 286,343 dropped (bounded, not exhaustive).
+// GENMC-BOUND: weak CAS spurious-failure bound 1: 1,408 complete executions, K = 953 dropped (bounded, not exhaustive).
 // GENMC-EXPECT: pass
 // GENMC-CALIBRATE: -DHG_CALIBRATE_ARENA_PUBLISH_HEAD
 //

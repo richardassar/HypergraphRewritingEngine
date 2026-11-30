@@ -143,12 +143,12 @@ K > 0 means the verdict is bounded at that N or M and is not exhaustive. Every l
 | `lock_free_list_completeness` | N = 1 | 6,248 | 4,420 | 184 |
 | `lock_free_list_pairs_meet_once` | N = 1 | 44 | 30 | 8 |
 | `lock_free_list_three_meet_once` | N = 1 | 4,848 | 3,341 | 288 |
-| `job_system_error_wait` | N = 1 | 2,288 | 345 | 286 |
+| `job_system_error_wait` | N = 1 | 2,792 | 387 | 349 |
 | `block_pool_exactly_once` | N = 1 | 363,984 | 259,015 | 1,126 |
 | `spine_min_rank` | N = 1 | 2,306,832 | 346,821 | 28,224 |
 | `quotient_mass_match_rendezvous` | N = 1 | 13,220,608 | 12,740,467 | 19,616 |
 | `quotient_instance_match_rendezvous` | N = 1 | 5,958,272 | 571,074 | 663,552 |
-| `arena_cursor_vs_shared_disjoint` | N = 1 | 406,912 | 286,343 | 7,680 (larger workload) |
+| `arena_cursor_vs_shared_disjoint` | N = 1 | 1,408 | 953 | 128 |
 | `engine_construct` | M = 1 | 60,112 | 561 | 1,768 |
 | `engine_rule` | M = 1 | running | running | 1,768 |
 | `causal_in_edge_order` | M = 1 | running | running | running |
