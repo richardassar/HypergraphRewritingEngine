@@ -103,6 +103,12 @@ private:
     int registry_slot_ = -1;                                           // home slot, or -1
 
     static inline thread_local JobSlotPool* t_pool_ = nullptr;         // trivial; MinGW-safe
+
+#if defined(HG_VERIFICATION)
+    // verification/genmc/job_slot_pool_trim_claim.cpp retires a pool with release_pool: the
+    // checker runs no thread-exit destructor, so TlsGuard never does.
+    friend struct JobSlotPoolHarness;
+#endif
 };
 
 }  // namespace jobs

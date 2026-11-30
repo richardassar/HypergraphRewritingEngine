@@ -121,10 +121,16 @@ std::size_t JobSlotPool::trim_retired_pools() {
     Registry& r = registry();
     std::size_t freed = 0;
     for (std::size_t i = 0; i < kMaxPools; ++i) {
+        // The claim acquire_pool makes: a thread taking a retired pool meanwhile and this trim
+        // cannot both hold it (verification/genmc/job_slot_pool_trim_claim.cpp).
+#if defined(HG_CALIBRATE_TRIM_NO_CLAIM)
+        if (!r.occupied[i].load(std::memory_order_acquire)) continue;
+#else
         bool expected = true;
         if (!r.occupied[i].compare_exchange_strong(expected, false, std::memory_order_acquire,
                                                    std::memory_order_relaxed))
             continue;
+#endif
         JobSlotPool* p = r.slots[i].load(std::memory_order_relaxed);
         p->local_free_head_ = nullptr;
         p->foreign_free_head_.store(nullptr, std::memory_order_relaxed);
