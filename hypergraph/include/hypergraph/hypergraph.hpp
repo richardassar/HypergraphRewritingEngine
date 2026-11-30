@@ -2,6 +2,7 @@
 #include "hgcommon/core.hpp"
 #include "hgcommon/cache_line.hpp"
 #include "hgcommon/namespace.hpp"
+#include "hgcommon/portable_intrinsics.hpp"   // atomic_raise
 
 #include <cstdint>
 #include <cstring>
@@ -202,12 +203,7 @@ class Hypergraph {
     // rendezvous fence: the match visits depths below it only, so its work follows the depth
     // reached and not the step budget.
     std::atomic<uint32_t> qc_depth_hi_{0};
-    void qc_note_depth(uint32_t depth) {
-        const uint32_t want = depth + 1;
-        uint32_t cur = qc_depth_hi_.load(std::memory_order_relaxed);
-        while (cur < want && !qc_depth_hi_.compare_exchange_weak(cur, want, std::memory_order_relaxed)) {
-        }
-    }
+    void qc_note_depth(uint32_t depth) { hgcommon::atomic_raise(qc_depth_hi_, depth + 1); }
     uint32_t qc_depth_bound(uint32_t max_steps) const {
         const uint32_t hi = qc_depth_hi_.load(std::memory_order_relaxed);
         return hi < max_steps ? hi : max_steps;

@@ -134,18 +134,21 @@ inline int floor_log2_64(uint64_t x) { return 63 - clz64(x); }
 // or more. `order` applies to the write. C++26 fetch_max where the library has it, Clang's
 // __atomic_fetch_max otherwise (the GenMC models compile with Clang, so the checker sees one
 // RMW). GCC and MSVC have neither; their path is a compare-exchange loop, which is also what
-// x86-64 executes for the other two, since the ISA has no atomic max.
+// x86-64 executes for the other two, since the ISA has no atomic max. Returns the value `a`
+// held before.
 template <class T>
-inline void atomic_raise(std::atomic<T>& a, T v, std::memory_order order = std::memory_order_relaxed) {
-    if (a.load(std::memory_order_relaxed) >= v) return;
+inline T atomic_raise(std::atomic<T>& a, T v, std::memory_order order = std::memory_order_relaxed) {
+    const T seen = a.load(std::memory_order_relaxed);
+    if (seen >= v) return seen;
 #if defined(__cpp_lib_atomic_min_max)
-    a.fetch_max(v, order);
+    return a.fetch_max(v, order);
 #elif defined(__clang__)
     static_assert(sizeof(std::atomic<T>) == sizeof(T) && std::atomic<T>::is_always_lock_free);
-    __atomic_fetch_max(reinterpret_cast<T*>(&a), v, static_cast<int>(order));
+    return __atomic_fetch_max(reinterpret_cast<T*>(&a), v, static_cast<int>(order));
 #else
-    T cur = a.load(std::memory_order_relaxed);
+    T cur = seen;
     while (cur < v && !a.compare_exchange_weak(cur, v, order, std::memory_order_relaxed)) {}
+    return cur;
 #endif
 }
 

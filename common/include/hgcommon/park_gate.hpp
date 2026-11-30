@@ -48,6 +48,7 @@
 // verification/tla/Quiescence.tla models the protocol.
 
 #include "hgcommon/park.hpp"
+#include "hgcommon/portable_intrinsics.hpp"   // atomic_raise
 #include "hgcommon/rendezvous.hpp"
 
 #include <atomic>
@@ -168,11 +169,7 @@ public:
                 return Search::Declined;
             }
         }
-        HG_STAT({
-            int seen = searching_max_.load(std::memory_order_relaxed);
-            while (s > seen &&
-                   !searching_max_.compare_exchange_weak(seen, s, std::memory_order_relaxed)) {}
-        });
+        HG_STAT(hgcommon::atomic_raise(searching_max_, s));
         return Search::Counted;
     }
 

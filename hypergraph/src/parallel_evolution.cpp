@@ -1969,13 +1969,8 @@ ParallelEvolutionEngine::MatchEpoch* ParallelEvolutionEngine::match_epoch(uint32
     MatchEpoch* e = x->epoch.get(&created);
     if (created) {
         HG_STAT(match_epochs_created_.fetch_add(1, std::memory_order_relaxed));
-        HG_STAT({
-            const size_t live = match_epochs_live_.fetch_add(1, std::memory_order_relaxed) + 1;
-            size_t seen = match_epochs_live_max_.load(std::memory_order_relaxed);
-            while (live > seen &&
-                   !match_epochs_live_max_.compare_exchange_weak(seen, live,
-                                                                 std::memory_order_relaxed)) {}
-        });
+        HG_STAT(hgcommon::atomic_raise(
+            match_epochs_live_max_, match_epochs_live_.fetch_add(1, std::memory_order_relaxed) + 1));
     }
     return e;
 }

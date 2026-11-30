@@ -1079,12 +1079,8 @@ bool Hypergraph::explore_depth_cas(StateId canonical_id, uint32_t& expected, uin
     const bool lowered = known.compare_exchange_weak(expected, desired, std::memory_order_acq_rel,
                                                      std::memory_order_acquire);
 #if HG_ENGINE_STATS
-    if (lowered && expected != hgcommon::kExploreNoDepth) {
-        const uint32_t by = expected - desired;
-        uint32_t seen = explore_depth_max_lowering_.load(std::memory_order_relaxed);
-        while (by > seen && !explore_depth_max_lowering_.compare_exchange_weak(
-                                seen, by, std::memory_order_relaxed)) {}
-    }
+    if (lowered && expected != hgcommon::kExploreNoDepth)
+        hgcommon::atomic_raise(explore_depth_max_lowering_, expected - desired);
 #endif
     return lowered;
 }
@@ -1828,10 +1824,7 @@ uint64_t Hypergraph::compute_and_cache_state_orbits(StateId s, const SparseBitse
 // =============================================================================
 
 int Hypergraph::raise_quotient_max_steps(int max_steps) {
-    int old = qc_max_steps_.load(std::memory_order_relaxed);
-    while (max_steps > old &&
-           !qc_max_steps_.compare_exchange_weak(old, max_steps, std::memory_order_relaxed)) {
-    }
+    const int old = hgcommon::atomic_raise(qc_max_steps_, max_steps);
     if (max_steps <= old) return -1;
     return old;
 }
