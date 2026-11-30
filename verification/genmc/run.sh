@@ -408,6 +408,12 @@ run_one() {
         local avail_kb; avail_kb="$(awk '/MemAvailable/ {print $2}' /proc/meminfo)"
         mem_cap_kb="${HG_GENMC_MEM_MB:+$((HG_GENMC_MEM_MB * 1024))}"
         mem_cap_kb="${mem_cap_kb:-$((avail_kb / 2))}"
+        # Each exploration thread (--nthreads=N) reserves a stack of the 2 GB limit set below,
+        # in address space, at creation; the cap adds N of them so pthread_create does not fail
+        # with EAGAIN under it.
+        local a nthreads=0
+        for a in "$@"; do case "$a" in --nthreads=*) nthreads="${a#--nthreads=}" ;; esac; done
+        mem_cap_kb=$((mem_cap_kb + nthreads * 2097152))
         echo "    memory cap: $((mem_cap_kb / 1024)) MB (address space)"
     fi
     # shellcheck disable=SC2086
