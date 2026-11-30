@@ -36,19 +36,20 @@ harness. The park protocol is checked on its spin backend, which waits on the sa
 |---|---|---|
 | P01 injector Deque, tagged head/tail CAS | 20 | deque_no_double_extraction (2), deque_tag_defeats_aba (2), job_system_error_wait (2), engine_* (3) |
 | P02 WorkStealingDeque take/steal | 25 | work_stealing_deque_no_double_take (3), job_system_error_wait (2), engine_* (3) |
-| P03 ParkGate park/wake | 38 | job_system_no_lost_wakeup (4), job_system_no_lost_wakeup_domains (4), job_system_error_wait (2), engine_* (3) |
+| P03 ParkGate park/wake | 38 | job_system_no_lost_wakeup (4), job_system_no_lost_wakeup_domains (4), job_system_error_wait (2), engine_* (3). The awake mask and the wake hint (`awake_mask_`, `wake_hint_`, relaxed) choose which deque a search reads first; no property rests on them, because the last look before a park (`find_work_exhaustive`) reads every deque. engine_* run them with two workers |
 | P04 JobSystem completion and quiescence | 27 | job_system_error_wait (2), engine_* (3) |
 | P05 JobSystem error latch and stop | 18 | job_system_error_wait (2) |
 | P06 JobSystem start/shutdown | 36 | job_system_error_wait (2), engine_* (3) |
 | P07 job run accounting | 2 | job_system_error_wait (2) |
 | P08 JobSlotPool foreign-free list | 11 | job_system_error_wait (2), engine_evolve (inferred, partial) |
+| P08 JobSlotPool registry claim (`acquire_pool` and `trim_retired_pools` each win `occupied[i]` true to false) | 4 | job_slot_pool_trim_claim (2) |
 | P09 ConcurrentMap insert/settle/lookup/grow/carry/drain | 54 | concurrent_map_agreement (2), concurrent_map_double_growth_2t (2), concurrent_map_double_growth_3t (3, SC), concurrent_map_repeated_offer (2), concurrent_map_resize (2), map_insert_existing_during_double_growth (2), map_lookup_during_growth (2), map_lookup_during_double_growth (3), frame_publication_is_atomic (2), claim_match_rendezvous (2) |
 | P10 ConcurrentKeySet claim/grow/migrate | 38 | key_set_contains_during_growth (2), key_set_contains_during_double_growth (3), key_set_distinct_keys_across_growth (2), key_set_enumeration (2), key_set_exactly_once (2), key_set_exactly_once_3t (3, SC), key_set_insert_existing_during_double_growth (3) |
 | P11 LockFreeList push/iterate | 21 | lock_free_list_completeness (2), lock_free_list_pairs_meet_once (2), lock_free_list_three_meet_once (3) |
 | P11 branchial pair recording (`CausalGraph::record_branchial_overlaps`: push, walk the entries before, lowest shared edge) | 2 | branchial_pair_once (2) |
 | P12 SegmentedArray segment creation and publication, and the look-ahead election (`ahead_` exchange, 813f22c8) | 6 | segmented_array_published_read (3; index 1 of a two-element segment elects the creation of segment 1, one candidate), causal_in_edge_order (2), engine_* (inferred). The scattered trigger (`set_scattered`, b591bd1d) is set by no harness; it moves only the index that triggers the election |
 | P13 arena: cursor, shared bump, block chain, construction fences | 49 | arena_cursor_vs_shared_disjoint (2), arena_high_water_max (2), arena_worker_index_exclusive (2), engine_* |
-| P14 arena block pool (tagged Treiber stack) | 10 | block_pool_exactly_once (2) on `hgcommon/pool_core.hpp`; the engine's instance is `!HG_VERIFICATION` |
+| P14 arena block pool (tagged Treiber stack) | 10 | block_pool_exactly_once (2) and block_pool_pop_fit (2; `pool_core_pop_fit`, the class search that holds several nodes) on `hgcommon/pool_core.hpp`; the engine's instance is `!HG_VERIFICATION` |
 | P18 DepthJoin settle cascade and report baton | 25 | depth_report_order (2) |
 | P19 explore depth relax and child registration | 3 | depth_relax_child_registration (2) |
 | P20 dedup claim | 2 | claim_match_rendezvous (2) |
@@ -98,7 +99,8 @@ sequence is the harness's, and the stop-cut and `resume_pending` branches of
 | P38 matcher early-termination flag, 4 | Every engine caller passes no `should_terminate`. |
 | P34 debug callback pointer, 3 | Set by no engine path. |
 | replay causal-pair chunks (`Hypergraph::QcPairList`: count stored release, head stored release), 4 | One writer per list (the worker whose `arena_worker_index()` names it); read after the workers finish. Pushes from a thread that is not a worker go to `qc_causal_pairs_outside_`, a LockFreeList (P11). |
-| P08 `JobSlotPool::release_pool`, 3 | Runs from a thread-exit destructor; the checker runs none (`__cxa_thread_atexit` records nothing). |
+| P08 `JobSlotPool::release_pool` at thread exit, 3 | Runs from a thread-exit destructor; the checker runs none (`__cxa_thread_atexit` records nothing). job_slot_pool_trim_claim calls it on main before its threads start. |
+| arena `trim_block_pool` (pool pops, pushes and unmaps), 3 | Called between served jobs and after the LibraryLink call, when no engine thread allocates; compiled out under `HG_VERIFICATION`. |
 | P09 `for_each`, `for_each_in_every_table`, `set_arena`, `bytes_allocated`, `size`, 12 | Read after the workers finish, or before they start. |
 | P11 move constructor/assignment, `reset`, 6 | Single-threaded lifecycle. |
 | P13 `mark`/`release`/`reset`/`allocate_single`, destructor list, `bytes_allocated`, 17 | Recycle and teardown paths; single-threaded or not on a harness path. |
