@@ -132,9 +132,12 @@ The harnesses added for rc2:
 
 ### Weak CAS bounds
 
-22 harnesses run a weak compare-exchange. N is the bound per thread and address
+26 harnesses run a weak compare-exchange; the table lists the 24 with a verdict. `quotient_capture_composition` has none (see "Open items"), and `quotient_capture_frame` gave none at M = 1, setup exempt, in 10,800 s; its verdict with strong CAS stands. N is the bound per thread and address
 (`--weak-cas-spurious-bound`); M is the bound per execution over all threads
-(`--weak-cas-spurious-total`). Before is the count on the checker that made such CASes strong.
+(`--weak-cas-spurious-total`). "Setup exempt" adds `--weak-cas-spurious-concurrent-only`: a weak
+CAS executed before the harness's first thread is created gets no spurious failure, and each
+failure that drops is counted in K (see "Setup exemption" below). Before is the count on the
+checker that made such CASes strong.
 K > 0 means the verdict is bounded at that N or M and is not exhaustive. Every listed verdict is
 "no errors", and every calibration cell of each harness is reported at the same bound.
 
@@ -156,15 +159,34 @@ K > 0 means the verdict is bounded at that N or M and is not exhaustive. Every l
 | `quotient_instance_match_rendezvous` | N = 1 | 5,958,272 | 571,074 | 663,552 |
 | `arena_cursor_vs_shared_disjoint` | N = 1 | 1,408 | 953 | 128 |
 | `state_invariants_fill_once` | M = 1, setup exempt | 26,732 | 420 | 8,229 |
-| `engine_construct` | M = 1 | 60,112 | 561 | 1,768 |
-| `engine_rule` | M = 1 | running | running | 1,768 |
-| `causal_in_edge_order` | M = 1 | running | running | running |
-| `branchial_pair_once` | M = 1 | running | running | running |
-| `keyed_twin_rendezvous` | M = 1, SC 1 switch | running | running | running |
-| `quotient_capture_register` | M = 1, SC 1 switch | running | running | running |
-| `quotient_capture_frame` | M = 1, SC 1 switch | running | running | running |
-| `keyed_intern_once` | M = 1, SC 4 switches | running | running | running |
-| `engine_evolve` | M = 1, SC 1 switch | running | running | 38 |
+| `engine_construct` | M = 1 | 755,904 | 66 | pending |
+| `engine_rule` | M = 1 | 755,904 | 66 | pending |
+| `causal_in_edge_order` | M = 1 | 3,136 | 19,760 | 128 |
+| `branchial_pair_once` | M = 1 | 25,856 | 57,378 | 2,048 |
+| `keyed_twin_rendezvous` | M = 1, SC 1 switch | 30,855 | 64,632 | 1,176 |
+| `quotient_capture_register` | M = 1, SC 1 switch, setup exempt | 5,940 | 10,881 | 659 |
+| `keyed_intern_once` | M = 1, SC 4 switches | 174,346 | 16,655 | 10,183 |
+| `engine_evolve` | M = 1, SC 1 switch, setup exempt | 846 | 65,985 | 47 |
+
+#### Setup exemption
+
+`quotient_capture_frame`, `quotient_capture_register`, `state_invariants_fill_once` and
+`engine_evolve` run with the setup exempt. The weak CAS sites their setup runs before the first
+thread, listed by the checker (`HG_GENMC_SETUP_CAS_SITES=1` with line tables), are two, each in a
+retry loop, and each is checked with spurious failures by a single-structure harness:
+
+| site | loop | checked with spurious failures by |
+|---|---|---|
+| `hypergraph/src/arena.cpp:631`, `ConcurrentHeterogeneousArena::grab_block`, the block chain push on `head_` | `do`/`while` until the exchange succeeds | `arena_cursor_vs_shared_disjoint` (N = 1) |
+| `hypergraph/include/hypergraph/lock_free_list.hpp:83`, `LockFreeList::push` | `do`/`while` until the exchange succeeds | `lock_free_list_completeness`, `lock_free_list_pairs_meet_once`, `lock_free_list_three_meet_once`, `lock_free_list_since_once` (N = 1) |
+
+`state_invariants_fill_once` runs none before its first thread; `engine_evolve`'s setup (the
+Hypergraph and the engine up to its workers' start) runs `arena.cpp:631` only, as
+`engine_construct` run with the exemption lists. The other weak compare-exchange sites outside
+tests (`deque.hpp:136,151,169,185`, `segmented_array.hpp:311`, `lock_free_list.hpp:109`,
+`arena.cpp:257,597,707`, `hypergraph.cpp:1057,1222,3171`, `job_pool.cpp:33`, `match_join.hpp:93`,
+`frame_writer.hpp:122`, and the compare-exchange fallback of `hgcommon::atomic_raise` that Clang does not compile) are
+each in a retry loop.
 
 At N = 1 the composed harnesses gave no verdict in 3,600 s (`engine_construct` and `engine_rule`):
 construction and worker start alone run dozens of weak CASes, and each successful one doubles the
@@ -400,8 +422,18 @@ amber, and 11 of the 1053 cases differ from it.
   registration with the other's capture is checked by no harness.
 - **Partial protocols.** The matching, rewriting and registration points reached only by
   `engine_evolve` are checked at its SC bound. `COVERAGE.md` marks them (partial).
-- **Thread exit.** The checker runs no thread-exit destructors, so `JobSlotPool::release_pool`
-  (called from `TlsGuard::~TlsGuard`, `job_system/src/job_pool.cpp`) is checked by no harness.
+- **Memset of a double array.** The checker's `PromoteMemIntrinsicPass` (`promoteMemSet`) accepts
+  a memset over integer and pointer types only. The "StepStatistics" geometry zero-initialises
+  `double` arrays (`hgcommon/state_alignment_core.hpp:235` and `:240`,
+  `hgcommon/state_geometry_core.hpp:1893`, from c7a489ba), and Clang lowers each to a memset.
+  `quotient_capture_register` links that code, and the checker stops on it with "Internal check
+  failed: typ->isIntegerTy() || typ->isPointerTy()" before it explores. The module of
+  `engine_evolve` holds the same memsets. The rows of both in "Weak CAS bounds" are verdicts on
+  the tree before c7a489ba (22 and 23 October).
+- **Thread exit.** The checker runs no thread-exit destructors. `JobSlotPool::release_pool`
+  (called from `TlsGuard::~TlsGuard`, `job_system/src/job_pool.cpp`) is checked by
+  `job_slot_pool_trim_claim`, which calls it on main before its threads start; a release from a
+  thread exiting while others run is checked by no harness.
 - **Worker index reuse.** Under `HG_VERIFICATION` the arena's worker index comes from a counter
   that never releases, and `arena_worker_index_exclusive` holds its indices. Release and
   re-acquire are not checked.

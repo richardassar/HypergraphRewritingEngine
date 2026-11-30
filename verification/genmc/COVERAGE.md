@@ -12,7 +12,7 @@ engine's call graph without a run that names the site.
 
 Every harness below except quotient_capture_composition reaches a verdict on the v0.19 fork
 with no execution cut at an unroll bound, and every harness carries `// GENMC-CALIBRATE:` cells
-that the checker catches (`HG_GENMC_CALIBRATE=1 run.sh`). The 23 harnesses that run a weak
+that the checker catches (`HG_GENMC_CALIBRATE=1 run.sh`). The 26 harnesses that run a weak
 compare-exchange have verdicts bounded on spurious failures (N per thread and address, or M per
 execution); `docs/VERIFICATION_STATUS.md` ("Weak CAS bounds") lists each bound and K, the
 spurious-failure options it dropped. Seven reach theirs under sequential
