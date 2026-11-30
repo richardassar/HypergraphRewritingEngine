@@ -35,13 +35,6 @@
 
 #include "genmc_support.hpp"
 
-// The same shim as arena_cursor_vs_shared_disjoint: arena.cpp is compiled into this program
-// and its over-aligned cursor array needs the aligned allocation functions.
-void* operator new(std::size_t n, std::align_val_t) { return ::operator new(n ? n : 1); }
-void* operator new[](std::size_t n, std::align_val_t) { return ::operator new(n ? n : 1); }
-void operator delete(void* p, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { ::operator delete(p); }
-
 #include "hypergraph/arena.hpp"
 #include "../../hypergraph/src/arena.cpp"
 

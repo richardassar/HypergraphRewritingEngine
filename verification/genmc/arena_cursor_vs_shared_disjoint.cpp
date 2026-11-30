@@ -59,18 +59,8 @@
 // The allocator's bodies live in arena.cpp, so the harness compiles that translation unit
 // rather than linking the whole engine: the property is the allocator's alone, and every
 // function it names is defined there.
-// The cursor array is over-aligned, so its allocation compiles to
-// operator new[](size_t, align_val_t), which GenMC does not implement. The unaligned form
-// satisfies it: alignment beyond the natural alignment is not a property this harness states.
-//
-// genmc_support.cpp carries the same shim for COMPOSED harnesses, and this cannot share that
-// definition: a replacement allocation function may not be inline, so it is defined once per
-// program, and a single-TU harness and a linked one are two programs. genmc_support.hpp and
-// genmc_support.cpp also both define __dso_handle, so a translation unit takes one or the other.
-void* operator new(std::size_t n, std::align_val_t) { return ::operator new(n ? n : 1); }
-void* operator new[](std::size_t n, std::align_val_t) { return ::operator new(n ? n : 1); }
-void operator delete(void* p, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { ::operator delete(p); }
+// The cursor array is over-aligned; genmc_support.hpp supplies the aligned operator new[] it
+// compiles to.
 
 #include "hypergraph/arena.hpp"
 #include "../../hypergraph/src/arena.cpp"

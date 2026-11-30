@@ -17,32 +17,9 @@
 #include <unordered_map>
 #include <utility>
 
-// ALIGNED ALLOCATION. Types the engine over-aligns to a cache line -- the map entry arrays, the
-// per-worker blocks -- compile to operator new[](size_t, align_val_t), which GenMC does not
-// implement. The unaligned operator new satisfies it: alignment beyond the natural alignment of the
-// object exists to keep two workers' writes off one cache line, and the checker has no cache lines.
-// The natural alignment atomics DO require comes with the allocation either way. Routing through
-// operator new rather than malloc is what makes it visible: GenMC models the C++ allocation
-// functions, and run.sh takes the SYSTEM stdlib.h rather than the checker's, so a direct malloc
-// call reaches the interpreter as an unknown external function.
-//
-// ZERO IS CLAMPED TO ONE. The standard requires operator new(0) to return a distinct non-null
-// pointer, and GenMC's address allocator refuses a zero-size request outright (an internal check,
-// not a diagnostic). One byte satisfies both: the pointer is distinct, and nothing reads it,
-// because a zero-size object has nothing to read.
-void* operator new(std::size_t n, std::align_val_t) { return ::operator new(n ? n : 1); }
-void* operator new[](std::size_t n, std::align_val_t) { return ::operator new(n ? n : 1); }
-void operator delete(void* p, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { ::operator delete(p); }
+#include "genmc_support.hpp"   // __dso_handle and the aligned allocation functions
 
 extern "C" {
-
-// THE TRANSLATION UNIT HANDLE that __cxa_atexit takes so a shared object can run its destructors
-// when it is unloaded. crtbegin.o defines it; under the checker there is no loader and its value
-// is never dereferenced, only passed along.
-void* __dso_handle = nullptr;
 
 // STATIC DESTRUCTOR REGISTRATION. A destructor registered here would run after main returns,
 // which is after every thread has been joined -- there is no concurrency left for it to
