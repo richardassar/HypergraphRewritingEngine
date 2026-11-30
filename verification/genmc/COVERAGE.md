@@ -1,10 +1,11 @@
 # GenMC coverage of the host engine's concurrent accesses
 
 Scope: every atomic operation, fence and cross-thread plain-field publication in
-`hypergraph/`, `job_system/`, `lockfree_deque/` and `common/include/hgcommon/` (host code; the
-device side is GPUMC's, under `verification/gpumc`). The inventory was taken by reading the
+`hypergraph/`, `job_system/`, `lockfree_deque/`, `common/include/hgcommon/` and `paclet_source/` (host code;
+the device side is GPUMC's, under `verification/gpumc`). The inventory was taken by reading the
 source at commit 70c5d508: 837 atomic access points and 39 plain-field publication pairs, grouped
-below into the protocols they implement. A point counts as reached when a harness calls the
+below into the protocols they implement. `paclet_source/` adds 6 points (P40, P41 and the
+device try-lock below) and `hgcommon/fan_in.hpp` 2 (P40). A point counts as reached when a harness calls the
 engine code that contains it; reach was traced per protocol from each harness's calls, not per
 instruction by an instrument, and rows marked (inferred) were traced through the composed
 engine's call graph without a run that names the site.
@@ -69,6 +70,7 @@ harness. The park protocol is checked on its spin backend, which waits on the sa
 | class-frame capture (`register_quotient_transition`: the match recorded on its class, `qc_capture_expansion`, the replay applied to the root instance, the descent to a bound instance, `SlotMatch::child_point`) | -- | quotient_capture_frame (2, SC, 1 context), quotient_capture_composition (2, partial) |
 | P32 configuration flags (written before workers start) | 36 | engine_* |
 | P35-P37, P39 bitset count cache, published-id marks, phase timing slot, id counters | 28 | engine_* (inferred) |
+| P40 fan-in join (`hgcommon::FanIn`: count stored, then acq_rel decrements; the last runs the join), used by `StepStatisticsJobs` for a step's pool, its finish and its overlap rows | 2 | fan_in_cascade (4: two stages, the second started by the first's join) |
 
 `engine_*` is engine_construct, engine_rule and engine_evolve: the composed engine with two
 workers and main. engine_construct and engine_rule reach construction, rule setup, worker
@@ -97,6 +99,9 @@ sequence is the harness's, and the stop-cut and `resume_pending` branches of
 | Points | Reason |
 |---|---|
 | P38 matcher early-termination flag, 4 | Every engine caller passes no `should_terminate`. |
+| P41 overlap row claim (`next_row`, relaxed fetch_add in `paclet_support.cpp`), 2 | Each row is taken by one read-modify-write; the rows' output is read after the rows' fan-in join (P40). |
+| device try-lock (`device_busy` in `hg_gpu_backend.cpp`: exchange acquire, store release), 3 | Its holder makes CUDA calls, which the checker cannot execute; a step that finds it held runs its rows on the host, so nothing waits on it. |
+| `HostJobs::wait` acquire fence, 1 | After `wait_for_completion` (P04). |
 | P34 debug callback pointer, 3 | Set by no engine path. |
 | replay causal-pair chunks (`Hypergraph::QcPairList`: count stored release, head stored release), 4 | One writer per list (the worker whose `arena_worker_index()` names it); read after the workers finish. Pushes from a thread that is not a worker go to `qc_causal_pairs_outside_`, a LockFreeList (P11). |
 | P08 `JobSlotPool::release_pool` at thread exit, 3 | Runs from a thread-exit destructor; the checker runs none (`__cxa_thread_atexit` records nothing). job_slot_pool_trim_claim calls it on main before its threads start. |

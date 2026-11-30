@@ -13,6 +13,7 @@
 #include "hypergraph/ir_canonicalization.hpp"
 #include "hgcommon/content_core.hpp"
 #include "hgcommon/utf8.hpp"
+#include "hgcommon/fan_in.hpp"
 #include "state_statistics.hpp"
 #include "hgcommon/quotient_multiplicity_core.hpp"
 #include "hgcommon/quotient_causal_core.hpp"
@@ -2239,14 +2240,14 @@ struct StepStatisticsJobs::Step {
     StepInput in;
     std::vector<const StepClass*> classes;
     std::vector<PoolPart> parts;
-    std::atomic<size_t> pool_remaining{0};
+    hgcommon::FanIn pool_join;
     std::unique_ptr<StepPoolFinish> finish;
-    std::atomic<size_t> finish_remaining{0};
+    hgcommon::FanIn finish_join;
     wxf::WXFValueAssociation pooled;
     std::unique_ptr<BranchialStepWork> work;
     wxf::WXFValueAssociation branchial;
     uint32_t matrices_over_limit = 0;
-    std::atomic<size_t> remaining{0};
+    hgcommon::FanIn rows_join;
     // Equilibrium: the step reserved just before this one when it is step - 1, and the one
     // reserved just after; this step's series, written before `closed`; its scores, final once
     // `eq_done` is set, and the steps of its chain up to it.
@@ -2326,14 +2327,6 @@ void StepStatisticsJobs::start(Step* s, StepInput in) {
     submit_([this, s] {
         s->work->prepare(workers_);
         const size_t n = s->work->parts();
-        auto run_part = [s](size_t p) {
-            s->work->rows(p);
-            if (s->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                s->branchial = s->work->finish();
-                s->matrices_over_limit = s->work->matrices_over_limit();
-                s->work.reset();
-            }
-        };
         // No overlap rows, or rows counted off the host.
         if (n == 0 || (device_rows_ && s->work->rows_view().k >= device_min_states_ &&
                        device_rows_(*s->work))) {
@@ -2342,9 +2335,14 @@ void StepStatisticsJobs::start(Step* s, StepInput in) {
             s->work.reset();
             return;
         }
-        s->remaining.store(n, std::memory_order_relaxed);
-        for (size_t p = 1; p < n; ++p) submit_([run_part, p] { run_part(p); });
-        run_part(0);
+        s->rows_join.run(
+            n, submit_, [s](size_t p) { s->work->rows(p); },
+            [s] {
+                s->branchial = s->work->finish();
+                s->matrices_over_limit = s->work->matrices_over_limit();
+                s->work.reset();
+            },
+            true);
     });
 }
 
@@ -2357,19 +2355,7 @@ void StepStatisticsJobs::pool(Step* s) {
     const size_t chunks = (s->classes.size() + kPoolChunk - 1) / kPoolChunk;
     s->parts.resize(chunks + (device ? 1 : 0));
     if (device) s->parts[chunks] = std::move(*s->in.device_part);
-    const size_t tasks = s->parts.size();
-    s->pool_remaining.store(tasks, std::memory_order_relaxed);
-    auto finish_task = [this, s](size_t t) {
-        s->finish->run(t);
-        if (s->finish_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            const bool equilibrium = (measures_ & kMeasureEquilibrium) != 0;
-            if (equilibrium) s->finish->equilibrium_series(s->series);
-            s->pooled = s->finish->record();
-            s->finish.reset();
-            if (equilibrium) close_equilibrium(s);
-        }
-    };
-    auto pool_task = [this, s, chunks, device, finish_task](size_t t) {
+    auto pool_task = [this, s, chunks, device](size_t t) {
         if (t < chunks) {
             const size_t begin = t * kPoolChunk;
             const size_t n = std::min(kPoolChunk, s->classes.size() - begin);
@@ -2377,17 +2363,24 @@ void StepStatisticsJobs::pool(Step* s) {
         } else {
             sort_part(s->parts[t]);
         }
-        if (s->pool_remaining.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    };
+    auto pool_done = [this, s] {
         s->finish = std::make_unique<StepPoolFinish>(s->step, std::move(s->parts), s->in.events,
                                                      std::move(s->in.rule_counts), measures_);
         s->classes = {};
         s->in = StepInput{};
-        const size_t n = s->finish->tasks();
-        s->finish_remaining.store(n, std::memory_order_relaxed);
-        for (size_t f = 1; f < n; ++f) submit_([finish_task, f] { finish_task(f); });
-        finish_task(0);
+        s->finish_join.run(
+            s->finish->tasks(), submit_, [s](size_t t) { s->finish->run(t); },
+            [this, s] {
+                const bool equilibrium = (measures_ & kMeasureEquilibrium) != 0;
+                if (equilibrium) s->finish->equilibrium_series(s->series);
+                s->pooled = s->finish->record();
+                s->finish.reset();
+                if (equilibrium) close_equilibrium(s);
+            },
+            true);
     };
-    for (size_t t = 0; t < tasks; ++t) submit_([pool_task, t] { pool_task(t); });
+    s->pool_join.run(s->parts.size(), submit_, pool_task, pool_done, false);
 }
 
 wxf::WXFValue step_statistics_on_host(marshal::HostJobs& host, std::map<uint32_t, StepInput> inputs,

@@ -79,6 +79,7 @@ and K are in "Weak CAS bounds" below.
 | ConcurrentKeySet | `key_set_exactly_once` (2), `key_set_exactly_once_3t` (3, SC, 1 context switch), `key_set_enumeration` (2), `key_set_contains_during_growth` (2), `key_set_contains_during_double_growth` (3), `key_set_distinct_keys_across_growth` (2), `key_set_insert_existing_during_double_growth` (3) |
 | LockFreeList | `lock_free_list_completeness` (2), `lock_free_list_pairs_meet_once` (2), `lock_free_list_three_meet_once` (3), `lock_free_list_since_once` (3) |
 | branchial pair recording | `branchial_pair_once` (2) |
+| step statistics fan-in join (`hgcommon/fan_in.hpp`) | `fan_in_cascade` (4) |
 | SegmentedArray publication | `segmented_array_published_read` (3) |
 | arena | `arena_cursor_vs_shared_disjoint` (2), `arena_high_water_max` (2), `arena_worker_index_exclusive` (2), `block_pool_exactly_once` (2), `block_pool_pop_fit` (2) |
 | frame publication | `frame_publication_is_atomic` (2) |
