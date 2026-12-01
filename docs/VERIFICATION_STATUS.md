@@ -189,9 +189,12 @@ K > 0 means the verdict is bounded at that N or M and is not exhaustive. Every l
 
 `quotient_capture_frame`, `quotient_capture_register`, `state_invariants_fill_once` and
 `engine_evolve` run with the setup exempt. The weak CAS sites their setup runs before the first
-thread, listed by the checker (`HG_GENMC_SETUP_CAS_SITES=1` with line tables; on this tree for
-`state_invariants_fill_once`, on the trees of their verdicts for the other three), are two,
-each in a retry loop, and each is checked with spurious failures by a single-structure harness:
+thread, listed by the checker (`HG_GENMC_SETUP_CAS_SITES=1` with line tables) in runs of the
+composed harnesses from 22 October on, are two, each in a retry loop, and each is checked with
+spurious failures by a single-structure harness. The option first exists in the checker of 22
+October (d54ec00), and the only verdicts of `quotient_capture_frame` and
+`quotient_capture_register` are the strong-CAS runs of 9 October, so no run with a verdict lists
+the setup sites of those two:
 
 | site | loop | checked with spurious failures by |
 |---|---|---|
