@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "hypergraph/arena.hpp"
+#include "hypergraph/hypergraph.hpp"
 #include "hgcommon/portable_intrinsics.hpp"
 
 #include <algorithm>
@@ -145,6 +146,49 @@ TEST(AtomicRaise, EndsAtTheLargestValue) {
         });
     for (auto& t : ts) t.join();
     EXPECT_EQ(shared.load(), 15u * 10000 + 9999);
+}
+
+// atomic_raise returns the value the atomic held before: the replaced value when it raises, the
+// held value when that is already v or more. Hypergraph::raise_quotient_max_steps reads it.
+TEST(AtomicRaise, ReturnsTheValueHeldBefore) {
+    std::atomic<int> a{7};
+    EXPECT_EQ(hgcommon::atomic_raise(a, 12), 7);    // raises: this compiler's path
+    EXPECT_EQ(a.load(), 12);
+    EXPECT_EQ(hgcommon::atomic_raise(a, 12), 12);   // equal: no write
+    EXPECT_EQ(hgcommon::atomic_raise(a, 3), 12);    // below: no write
+    EXPECT_EQ(a.load(), 12);
+}
+
+// The compare-exchange path of atomic_raise (GCC and MSVC), from a stale read. A read below the
+// value held makes the first exchange fail: when the value held is below v the loop raises it
+// and returns it, and when it is v or more the loop returns it without a write.
+TEST(AtomicRaise, TheCompareExchangePathReturnsTheValueHeldBefore) {
+    std::atomic<uint64_t> a{7};
+    EXPECT_EQ(hgcommon::atomic_raise_cas(a, uint64_t{5}, uint64_t{12}, std::memory_order_relaxed), 7u);
+    EXPECT_EQ(a.load(), 12u);
+    EXPECT_EQ(hgcommon::atomic_raise_cas(a, uint64_t{5}, uint64_t{9}, std::memory_order_relaxed), 12u);
+    EXPECT_EQ(a.load(), 12u);
+    EXPECT_EQ(hgcommon::atomic_raise_cas(a, uint64_t{12}, uint64_t{20}, std::memory_order_relaxed), 12u);
+    EXPECT_EQ(a.load(), 20u);
+}
+
+#if defined(__cpp_lib_atomic_min_max) || defined(__clang__)
+// The read-modify-write path, where the compiler has one, also returns the replaced value.
+TEST(AtomicRaise, TheReadModifyWritePathReturnsTheReplacedValue) {
+    std::atomic<uint32_t> a{1};
+    EXPECT_EQ(hgcommon::atomic_raise(a, uint32_t{40}), 1u);
+    EXPECT_EQ(a.load(), 40u);
+}
+#endif
+
+// Hypergraph::raise_quotient_max_steps returns the bound it replaced, or -1 when the bound
+// already covers the request.
+TEST(AtomicRaise, RaiseQuotientMaxStepsReportsTheBoundItReplaced) {
+    hg::engine::Hypergraph g;
+    EXPECT_EQ(g.raise_quotient_max_steps(4), 0);
+    EXPECT_EQ(g.raise_quotient_max_steps(6), 4);
+    EXPECT_EQ(g.raise_quotient_max_steps(6), -1);
+    EXPECT_EQ(g.raise_quotient_max_steps(2), -1);
 }
 
 // An arena's block bytes count every block it grabbed, and the process-wide high-water mark is at

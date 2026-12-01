@@ -136,6 +136,17 @@ inline int floor_log2_64(uint64_t x) { return 63 - clz64(x); }
 // RMW). GCC and MSVC have neither; their path is a compare-exchange loop, which is also what
 // x86-64 executes for the other two, since the ISA has no atomic max. Returns the value `a`
 // held before.
+//
+// atomic_raise_cas is the compare-exchange loop, started from `seen`, a value of `a` read
+// earlier. It returns the value the successful exchange replaced, or the first value read that
+// is v or more.
+template <class T>
+inline T atomic_raise_cas(std::atomic<T>& a, T seen, T v, std::memory_order order) {
+    T cur = seen;
+    while (cur < v && !a.compare_exchange_weak(cur, v, order, std::memory_order_relaxed)) {}
+    return cur;
+}
+
 template <class T>
 inline T atomic_raise(std::atomic<T>& a, T v, std::memory_order order = std::memory_order_relaxed) {
     const T seen = a.load(std::memory_order_relaxed);
@@ -146,9 +157,7 @@ inline T atomic_raise(std::atomic<T>& a, T v, std::memory_order order = std::mem
     static_assert(sizeof(std::atomic<T>) == sizeof(T) && std::atomic<T>::is_always_lock_free);
     return __atomic_fetch_max(reinterpret_cast<T*>(&a), v, static_cast<int>(order));
 #else
-    T cur = seen;
-    while (cur < v && !a.compare_exchange_weak(cur, v, order, std::memory_order_relaxed)) {}
-    return cur;
+    return atomic_raise_cas(a, seen, v, order);
 #endif
 }
 
