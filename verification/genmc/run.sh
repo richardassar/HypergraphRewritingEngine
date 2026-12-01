@@ -412,10 +412,10 @@ run_one() {
         # address space, at creation; the cap adds one such stack per thread so pthread_create
         # does not fail with EAGAIN under it. With --nthreads N above 1 the checker starts N
         # exploration threads (lli/main.cpp, ThreadPool); with 1, the default, it explores on its
-        # main thread, whose stack is already inside the cap. HG_GENMC_PROGRESS starts one
-        # heartbeat thread (Support/HgProgress.hpp). N is read from the harness's GENMC-ARGS and
-        # the caller's arguments, in the forms -nthreads=N, --nthreads=N, -nthreads N and
-        # --nthreads N.
+        # main thread, whose stack is already inside the cap. HG_GENMC_PROGRESS, set to any value
+        # including the empty string, starts one heartbeat thread (Support/HgProgress.hpp). N is
+        # read from the harness's GENMC-ARGS and the caller's arguments, in the forms -nthreads=N,
+        # --nthreads=N, -nthreads N and --nthreads N.
         local a prev="" nthreads=1 stacks
         # shellcheck disable=SC2086
         for a in $extra "$@"; do
@@ -425,7 +425,7 @@ run_one() {
         done
         stacks=0
         [ "$nthreads" -gt 1 ] 2>/dev/null && stacks="$nthreads"
-        [ -n "${HG_GENMC_PROGRESS:-}" ] && stacks=$((stacks + 1))
+        [ -n "${HG_GENMC_PROGRESS+x}" ] && stacks=$((stacks + 1))
         mem_cap_kb=$((mem_cap_kb + stacks * 2097152))
         echo "    memory cap: $((mem_cap_kb / 1024)) MB (address space)"
     fi
