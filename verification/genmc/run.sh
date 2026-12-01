@@ -408,12 +408,25 @@ run_one() {
         local avail_kb; avail_kb="$(awk '/MemAvailable/ {print $2}' /proc/meminfo)"
         mem_cap_kb="${HG_GENMC_MEM_MB:+$((HG_GENMC_MEM_MB * 1024))}"
         mem_cap_kb="${mem_cap_kb:-$((avail_kb / 2))}"
-        # Each exploration thread (--nthreads=N) reserves a stack of the 2 GB limit set below,
-        # in address space, at creation; the cap adds N of them so pthread_create does not fail
-        # with EAGAIN under it.
-        local a nthreads=0
-        for a in "$@"; do case "$a" in --nthreads=*) nthreads="${a#--nthreads=}" ;; esac; done
-        mem_cap_kb=$((mem_cap_kb + nthreads * 2097152))
+        # Every thread the checker starts reserves a stack of the 2 GB limit set below, in
+        # address space, at creation; the cap adds one such stack per thread so pthread_create
+        # does not fail with EAGAIN under it. With --nthreads N above 1 the checker starts N
+        # exploration threads (lli/main.cpp, ThreadPool); with 1, the default, it explores on its
+        # main thread, whose stack is already inside the cap. HG_GENMC_PROGRESS starts one
+        # heartbeat thread (Support/HgProgress.hpp). N is read from the harness's GENMC-ARGS and
+        # the caller's arguments, in the forms -nthreads=N, --nthreads=N, -nthreads N and
+        # --nthreads N.
+        local a prev="" nthreads=1 stacks
+        # shellcheck disable=SC2086
+        for a in $extra "$@"; do
+            case "$a" in -nthreads=*|--nthreads=*) nthreads="${a#*=}" ;; esac
+            case "$prev" in -nthreads|--nthreads) nthreads="$a" ;; esac
+            prev="$a"
+        done
+        stacks=0
+        [ "$nthreads" -gt 1 ] 2>/dev/null && stacks="$nthreads"
+        [ -n "${HG_GENMC_PROGRESS:-}" ] && stacks=$((stacks + 1))
+        mem_cap_kb=$((mem_cap_kb + stacks * 2097152))
         echo "    memory cap: $((mem_cap_kb / 1024)) MB (address space)"
     fi
     # shellcheck disable=SC2086
