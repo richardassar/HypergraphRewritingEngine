@@ -1,6 +1,7 @@
 // GENMC-CALIBRATE: -DHG_CALIBRATE_POP_FIT_DROP_ASIDE
 // GENMC-ARGS: --disable-estimation --weak-cas-spurious-bound=1
 // GENMC-BOUND: weak CAS spurious-failure bound 1: 50,352 complete executions, K = 36,711 dropped (bounded, not exhaustive).
+// GENMC-EXPECT: pass
 //
 // GenMC harness: the block pool's class search hands every node to exactly one thread and loses
 // none, while a thread holds several nodes at once.

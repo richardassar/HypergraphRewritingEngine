@@ -1,5 +1,6 @@
 // GENMC-ARGS: --disable-estimation
 // GENMC-BOUND: no weak compare-exchange; 384 complete executions (exhaustive).
+// GENMC-EXPECT: pass
 // GENMC-CALIBRATE: -DHG_CALIBRATE_EPOCH_RETIRE_OWN_STEP
 // GENMC-CALIBRATE: -DHG_CALIBRATE_EPOCH_INSTALL_STORE
 //

@@ -1,6 +1,7 @@
 // GENMC-LINK: engine
 // GENMC-ARGS: --disable-estimation --weak-cas-spurious-total=1 --weak-cas-spurious-concurrent-only
 // GENMC-BOUND: weak CAS spurious-failure bound of 1 per execution, none before the first thread: 26,732 complete executions, K = 420 dropped (bounded, not exhaustive).
+// GENMC-EXPECT: pass
 // GENMC-DEFINES: -DHG_CONCURRENT_MAP_INITIAL_CAPACITY=16 -DHG_MAX_ARENA_WORKERS=8 -DHG_ARENA_BLOCK_SIZE=512
 // GENMC-CALIBRATE: -DHG_CALIBRATE_INVARIANTS_PLAIN_PUBLISH
 //

@@ -1,5 +1,7 @@
 // GENMC-LINK: job_system
 // GENMC-ARGS: --disable-estimation
+// GENMC-BOUND: no weak compare-exchange executed; 5 complete executions (exhaustive).
+// GENMC-EXPECT: pass
 // GENMC-DEFINES: -DHG_JOB_MAX_POOLS=2 -DHG_JOB_CHUNK_SLOTS=2
 // GENMC-CALIBRATE: -DHG_CALIBRATE_TRIM_NO_CLAIM
 //
