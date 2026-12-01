@@ -22,7 +22,9 @@
 // NOT EXHAUSTIVE. The checker's estimate is 2^97 executions, 57% of the choices inside the two
 // Rewriter::apply calls (state registration, canonical maps, the arena). Measured on the v0.19
 // fork without --unroll and before the define: 307 executions in 516 s with 601 revisits
-// pending, no error.
+// pending, no error. From c7a489ba the checker stops before it explores ("Internal check failed:
+// typ->isIntegerTy() || typ->isPointerTy()", a memset over a double array;
+// docs/VERIFICATION_STATUS.md, Open items).
 #include "hypergraph/hypergraph.hpp"
 #include "hypergraph/rewriter.hpp"
 #include "hypergraph/pattern.hpp"

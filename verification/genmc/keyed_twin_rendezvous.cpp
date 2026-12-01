@@ -24,6 +24,12 @@
 // executions in 231 s. The RC11 estimate is 2^51 executions, and 2 context switches gave no
 // verdict in 1,500 s (11,000 executions).
 //
+// VERDICTS BY TREE. The 1,265 executions above are with strong CAS, on the tree of 9 October. At
+// one spurious failure per execution, the bound in GENMC-ARGS, on the tree of 22 October: no
+// errors, 30,855 complete executions, K = 64,632. From c7a489ba the checker stops before it
+// explores ("Internal check failed: typ->isIntegerTy() || typ->isPointerTy()", a memset over a
+// double array; docs/VERIFICATION_STATUS.md, Open items), so this tree gives no verdict.
+//
 // CALIBRATED. -DHG_CALIBRATE_TWIN_TAKE_UNPUBLISHED takes a twin's results without checking that
 // it published them, so a child that finds its twin before the twin's key is stored records 0.
 #include "hypergraph/hypergraph.hpp"

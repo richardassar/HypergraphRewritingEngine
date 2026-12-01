@@ -25,6 +25,12 @@
 // qr_apply. The RC11 behaviour of the rendezvous the captures meet in is
 // quotient_instance_match_rendezvous's.
 //
+// VERDICTS BY TREE. The 4,392 executions above are with strong CAS, on the tree of 9 October. At
+// one spurious failure per execution with the setup exempt, the bound in GENMC-ARGS: no verdict
+// in 10,800 s. From c7a489ba the checker stops before it explores ("Internal check failed:
+// typ->isIntegerTy() || typ->isPointerTy()", a memset over a double array;
+// docs/VERIFICATION_STATUS.md, Open items), so this tree gives no verdict and no estimate.
+//
 // CALIBRATED. -DHG_CALIBRATE_LIST_NO_RETRY publishes a LockFreeList push without retrying a
 // failed exchange, so the two captures' pushes onto the class's match list can lose one.
 #include "hypergraph/hypergraph.hpp"

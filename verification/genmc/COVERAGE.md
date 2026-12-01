@@ -10,12 +10,18 @@ engine code that contains it; reach was traced per protocol from each harness's 
 instruction by an instrument, and rows marked (inferred) were traced through the composed
 engine's call graph without a run that names the site.
 
-Every harness below except quotient_capture_composition reaches a verdict on the v0.19 fork
+Every harness below except quotient_capture_composition has reached a verdict on the v0.19 fork
 with no execution cut at an unroll bound, and every harness carries `// GENMC-CALIBRATE:` cells
-that the checker catches (`HG_GENMC_CALIBRATE=1 run.sh`). The 26 harnesses that run a weak
-compare-exchange have verdicts bounded on spurious failures (N per thread and address, or M per
-execution); `docs/VERIFICATION_STATUS.md` ("Weak CAS bounds") lists each bound and K, the
-spurious-failure options it dropped. Seven reach theirs under sequential
+that the checker catches (`HG_GENMC_CALIBRATE=1 run.sh`). On this tree the checker stops before
+it explores keyed_twin_rendezvous, quotient_capture_register, quotient_capture_frame and
+quotient_capture_composition, at an internal check on a memset over a double array, and the
+transform of engine_evolve runs out of memory at 13,000 MB (`docs/VERIFICATION_STATUS.md`, Open
+items). The credits below of keyed_twin_rendezvous, quotient_capture_register,
+quotient_capture_frame and engine_evolve come from trees before c7a489ba, each named with its
+credit. 26 harnesses run a weak compare-exchange, and 23 of them have verdicts bounded on
+spurious failures (N per thread and address, or M per execution); `docs/VERIFICATION_STATUS.md`
+("Weak CAS bounds") lists each bound and K, the spurious-failure options it dropped. Seven reach
+theirs under sequential
 consistency with a context bound (listed under "Bounds" below): engine_evolve,
 keyed_intern_once, keyed_twin_rendezvous, quotient_capture_frame, quotient_capture_register and
 the two 3-thread harnesses. quotient_capture_composition runs to the end of main (its
@@ -60,16 +66,16 @@ harness. The park protocol is checked on its spin backend, which waits on the sa
 | P22 spine sampling (`own_min_key`, `own_spawned`) | 6 | spine_min_rank (3) on the engine's `MatchJoin` members (`hypergraph/match_join.hpp`) |
 | P23 stop and resume flags | 29 | engine_* (3) |
 | P24 causal producer/consumer rendezvous | 2 | causal_in_edge_order (2) |
-| P25 edge/state/event publication by fence | 12 | causal_in_edge_order (2), quotient_capture_register (2, SC, 1 context), engine_evolve (partial) |
-| P26 state identity publication (hash, id, rank and orbit tables) | 26 | quotient_capture_register (2, SC, 1 context; Full, orbit tables, colliding class keys), keyed_twin_rendezvous (2, SC, 1 context), engine_evolve (partial) |
+| P25 edge/state/event publication by fence | 12 | causal_in_edge_order (2), quotient_capture_register (2, SC, 1 context; tree of 9 October), engine_evolve (partial; tree of 23 October) |
+| P26 state identity publication (hash, id, rank and orbit tables) | 26 | quotient_capture_register (2, SC, 1 context; Full, orbit tables, colliding class keys; tree of 9 October), keyed_twin_rendezvous (2, SC, 1 context; tree of 22 October), engine_evolve (partial; tree of 23 October) |
 | P27 keyed rewrites: the rewrite intern (`intern_rewrite` on `rewrite_map_`, `next_rewrite_id_`) and the token cache fill (`edge_token`, `cache_edge_token`) | about 9 of 17 | keyed_intern_once (2, SC, 4 contexts) |
-| P27 keyed rewrites: the twin claim and take (`claim_twin` offer-first, `same_tokens`, `take_twin` after the twin publishes its key), through `create_or_get_canonical_state` | about 8 of 17 | keyed_twin_rendezvous (2, SC, 1 context) |
+| P27 keyed rewrites: the twin claim and take (`claim_twin` offer-first, `same_tokens`, `take_twin` after the twin publishes its key), through `create_or_get_canonical_state` | about 8 of 17 | keyed_twin_rendezvous (2, SC, 1 context; tree of 22 October) |
 | P28 quotient instance/match rendezvous | 9 | quotient_instance_match_rendezvous (4) |
 | P28 an instance's claim chain (`hgcommon::qr_claim_chain`: a block installed by compare-and-swap on its predecessor's link, bits by fetch_or) | 4 | claim_chain_exactly_once (2) |
 | P29 quotient multiplicity mass cascade | 14 | quotient_mass_match_rendezvous (3) |
 | P30 quotient replay signature cache | 7 | runsig_cache_step (2): the match's step and key cells (`hgcommon::qr_cached_key`, `qr_cache_key`), 4 points. The class claim on `qc_canon_events_` is a ConcurrentMap claim (P09), the per-event record a SegmentedArray emplace (P12) and `qc_num_canon_events_` a relaxed counter read after the run |
-| P31 quotient id allocation and bounds | 27 | quotient_capture_frame (2, SC, 1 context), quotient_capture_composition (2, partial) |
-| class-frame capture (`register_quotient_transition`: the match recorded on its class, `qc_capture_expansion`, the replay applied to the root instance, the descent to a bound instance, `SlotMatch::child_point`) | -- | quotient_capture_frame (2, SC, 1 context), quotient_capture_composition (2, partial) |
+| P31 quotient id allocation and bounds | 27 | quotient_capture_frame (2, SC, 1 context; tree of 9 October), quotient_capture_composition (2, partial) |
+| class-frame capture (`register_quotient_transition`: the match recorded on its class, `qc_capture_expansion`, the replay applied to the root instance, the descent to a bound instance, `SlotMatch::child_point`) | -- | quotient_capture_frame (2, SC, 1 context; tree of 9 October), quotient_capture_composition (2, partial) |
 | P32 configuration flags (written before workers start) | 36 | engine_* |
 | P35-P37, P39 bitset count cache, published-id marks, phase timing slot, id counters | 28 | engine_* (inferred) |
 | P40 fan-in join (`hgcommon::FanIn`: count stored, then acq_rel decrements; the last runs the join), used by `StepStatisticsJobs` for a step's pool, its finish and its overlap rows | 2 | fan_in_cascade (4: two stages, the second started by the first's join) |
@@ -125,7 +131,9 @@ sequence is the harness's, and the stop-cut and `resume_pending` branches of
   is 2^87 executions. quotient_capture_register checks sequential consistency with 1 context
   switch: its RC11 estimate is 2^61 executions. The two split quotient_capture_composition by
   phase (registration, then capture); an interleaving of one rewrite's registration with the
-  other's capture is checked by the composition alone, which has no verdict.
+  other's capture is checked by the composition alone, which has no verdict. These RC11 figures
+  of engine_evolve, keyed_twin_rendezvous, quotient_capture_frame and quotient_capture_register
+  come from the trees of their verdicts; on this tree the checker gives none for them.
 - concurrent_map_double_growth_3t and key_set_exactly_once_3t check sequential consistency with a
   context bound (`--sc --bound`); GenMC's bounding requires `--sc`. They find interleaving
   defects, not weak-memory ones. Their RC11 counterparts are the two-thread harnesses of the same

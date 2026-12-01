@@ -63,10 +63,16 @@ The bound and K of each harness are in the table under "Weak CAS bounds" below.
 
 ### Harnesses
 
-All harnesses except `quotient_capture_composition` reach a verdict with no execution cut at an
-unroll bound, and every calibration cell is caught. Verdicts are under RC11 unless the table says
-otherwise. A harness whose module holds a weak compare-exchange has a bounded verdict; its bound
-and K are in "Weak CAS bounds" below.
+Every harness except `quotient_capture_composition` has reached a verdict with no execution cut
+at an unroll bound, and every calibration cell is caught. On this tree the checker stops before
+it explores `keyed_twin_rendezvous`, `quotient_capture_register`, `quotient_capture_frame` and
+`quotient_capture_composition`, at an internal check on a memset over a double array, and the
+transform of `engine_evolve` runs out of memory at 13,000 MB before it reaches the same memsets
+(see Open items). The verdicts of `keyed_twin_rendezvous`, `quotient_capture_register`,
+`quotient_capture_frame` and `engine_evolve` come from trees before c7a489ba, and each is marked
+with its tree. Verdicts are under RC11 unless the table says otherwise. A harness whose module
+holds a weak compare-exchange has a bounded verdict; its bound and K are in "Weak CAS bounds"
+below.
 
 | protocol | harnesses (threads) |
 |---|---|
@@ -94,9 +100,9 @@ and K are in "Weak CAS bounds" below.
 | quotient instance/match rendezvous | `quotient_instance_match_rendezvous` (4), `claim_chain_exactly_once` (2) |
 | quotient multiplicity mass | `quotient_mass_match_rendezvous` (3) |
 | quotient replay signature cache | `runsig_cache_step` (2) |
-| keyed rewrites | `keyed_intern_once` (2, SC, 4 context switches), `keyed_twin_rendezvous` (2, SC, 1 context switch) |
-| quotient capture | `quotient_capture_register` (2, SC, 1 context switch), `quotient_capture_frame` (2, SC, 1 context switch), `quotient_capture_composition` (2, no verdict) |
-| composed engine | `engine_construct` (3), `engine_rule` (3), `engine_evolve` (3, SC, 1 context switch) |
+| keyed rewrites | `keyed_intern_once` (2, SC, 4 context switches), `keyed_twin_rendezvous` (2, SC, 1 context switch; tree of 22 October) |
+| quotient capture | `quotient_capture_register` (2, SC, 1 context switch; strong CAS, tree of 9 October), `quotient_capture_frame` (2, SC, 1 context switch; strong CAS, tree of 9 October), `quotient_capture_composition` (2, no verdict) |
+| composed engine | `engine_construct` (3), `engine_rule` (3), `engine_evolve` (3, SC, 1 context switch; tree of 23 October) |
 
 The harnesses added for rc2:
 
@@ -120,19 +126,31 @@ The harnesses added for rc2:
   with 4 context switches (bounded; see "Weak CAS bounds").
 - `keyed_twin_rendezvous`: two children with one token set, made at once under Full
   canonicalisation, end in one class with one nonzero key (`claim_twin`, `take_twin`). Under SC
-  with 1 context switch (bounded; see "Weak CAS bounds").
+  with 1 context switch (bounded; see "Weak CAS bounds"), on the tree of 22 October; on this tree
+  the checker stops before it explores (see Open items).
 - `quotient_capture_register` and `quotient_capture_frame` split `quotient_capture_composition` by
   phase. Registration: two rewrites of one parent through `Rewriter::apply` give two events and
   two children in their own classes with published keys and orbit tables, with every class claim
   on one key. Capture: both matches are recorded on the parent's class. Both under SC with 1
-  context switch (bounded; see "Weak CAS bounds").
+  context switch. Both verdicts have strong CAS and come from the tree of 9 October: 2,684
+  executions for registration and 4,392 for capture. At one spurious failure per execution
+  neither gave a verdict (7,200 s and 10,800 s), and on this tree the checker stops on both
+  before it explores (see Open items).
 - `job_system_error_wait`: after a job fails, `wait_for_completion` returns only once no worker is
   inside a job. One worker and one job at `--unroll=64`, clean (bounded; see "Weak CAS bounds"). The calibration
   returns from the wait when the error is seen.
 
 ### Weak CAS bounds
 
-26 harnesses run a weak compare-exchange; the table lists the 24 with a verdict. `quotient_capture_composition` has none (see "Open items"), and `quotient_capture_frame` gave none at M = 1, setup exempt, in 10,800 s; its verdict with strong CAS stands. N is the bound per thread and address
+The modules of 28 harnesses hold a weak compare-exchange (`cmpxchg weak` in the module `run.sh`
+hands the checker). `arena_high_water_max` and `job_slot_pool_trim_claim` execute none of theirs:
+the first calls `note_block_grab` only, and the second frees no job slot from another thread, the
+one path to its weak compare-exchange (`job_pool.cpp:33`). The other 26 run one, and the table lists the 23 with a verdict.
+`quotient_capture_composition` has none (see "Open items"). `quotient_capture_frame` gave none at
+M = 1, setup exempt, in 10,800 s, and `quotient_capture_register` none at M = 1 without the setup
+exemption in 7,200 s; the verdict of each with strong CAS stands. The counts come from runs
+between 14 October and 1 December; the bound column names the tree of a row that cannot run on
+this tree. N is the bound per thread and address
 (`--weak-cas-spurious-bound`); M is the bound per execution over all threads
 (`--weak-cas-spurious-total`). "Setup exempt" adds `--weak-cas-spurious-concurrent-only`: a weak
 CAS executed before the harness's first thread is created gets no spurious failure, and each
@@ -163,30 +181,32 @@ K > 0 means the verdict is bounded at that N or M and is not exhaustive. Every l
 | `engine_rule` | M = 1 | 755,904 | 66 | pending |
 | `causal_in_edge_order` | M = 1 | 3,136 | 19,760 | 128 |
 | `branchial_pair_once` | M = 1 | 25,856 | 57,378 | 2,048 |
-| `keyed_twin_rendezvous` | M = 1, SC 1 switch | 30,855 | 64,632 | 1,176 |
-| `quotient_capture_register` | M = 1, SC 1 switch, setup exempt | 5,940 | 10,881 | 659 |
+| `keyed_twin_rendezvous` | M = 1, SC 1 switch; tree of 22 October (on this tree the checker stops at its internal check) | 30,855 | 64,632 | 1,176 |
 | `keyed_intern_once` | M = 1, SC 4 switches | 174,346 | 16,655 | 10,183 |
-| `engine_evolve` | M = 1, SC 1 switch, setup exempt | 846 | 65,985 | 47 |
+| `engine_evolve` | M = 1, SC 1 switch, setup exempt; tree of 23 October (on this tree the transform runs out of memory at 13,000 MB) | 846 | 65,985 | 47 |
 
 #### Setup exemption
 
 `quotient_capture_frame`, `quotient_capture_register`, `state_invariants_fill_once` and
 `engine_evolve` run with the setup exempt. The weak CAS sites their setup runs before the first
-thread, listed by the checker (`HG_GENMC_SETUP_CAS_SITES=1` with line tables), are two, each in a
-retry loop, and each is checked with spurious failures by a single-structure harness:
+thread, listed by the checker (`HG_GENMC_SETUP_CAS_SITES=1` with line tables; on this tree for
+`state_invariants_fill_once`, on the trees of their verdicts for the other three), are two,
+each in a retry loop, and each is checked with spurious failures by a single-structure harness:
 
 | site | loop | checked with spurious failures by |
 |---|---|---|
 | `hypergraph/src/arena.cpp:631`, `ConcurrentHeterogeneousArena::grab_block`, the block chain push on `head_` | `do`/`while` until the exchange succeeds | `arena_cursor_vs_shared_disjoint` (N = 1) |
 | `hypergraph/include/hypergraph/lock_free_list.hpp:83`, `LockFreeList::push` | `do`/`while` until the exchange succeeds | `lock_free_list_completeness`, `lock_free_list_pairs_meet_once`, `lock_free_list_three_meet_once`, `lock_free_list_since_once` (N = 1) |
 
-`state_invariants_fill_once` runs none before its first thread; `engine_evolve`'s setup (the
+`state_invariants_fill_once`'s setup runs `arena.cpp:631` twice, in the arena's constructor
+and in the map's first block (listed by the checker on this tree); `engine_evolve`'s setup (the
 Hypergraph and the engine up to its workers' start) runs `arena.cpp:631` only, as
 `engine_construct` run with the exemption lists. The other weak compare-exchange sites outside
 tests (`deque.hpp:136,151,169,185`, `segmented_array.hpp:311`, `lock_free_list.hpp:109`,
 `arena.cpp:257,597,707`, `hypergraph.cpp:1057,1222,3171`, `job_pool.cpp:33`, `match_join.hpp:93`,
-`frame_writer.hpp:122`, and the compare-exchange fallback of `hgcommon::atomic_raise` that Clang does not compile) are
-each in a retry loop.
+`frame_writer.hpp:122`, and `hgcommon::atomic_raise_cas` at `portable_intrinsics.hpp:146`, the
+compare-exchange path of `atomic_raise` on GCC and MSVC, which no harness compiles) are each in a
+retry loop.
 
 At N = 1 the composed harnesses gave no verdict in 3,600 s (`engine_construct` and `engine_rule`):
 construction and worker start alone run dozens of weak CASes, and each successful one doubles the
@@ -413,7 +433,10 @@ amber, and 11 of the 1053 cases differ from it.
   `keyed_twin_rendezvous` (1 switch; RC11 estimate 2^51 executions), `quotient_capture_frame` (1
   switch; RC11 estimate 2^87), `quotient_capture_register` (1 switch; RC11 estimate 2^61),
   `concurrent_map_double_growth_3t` (4 switches) and `key_set_exactly_once_3t` (1 switch). The
-  two 3-thread harnesses have RC11 counterparts at two threads.
+  two 3-thread harnesses have RC11 counterparts at two threads. The RC11 figures of
+  `engine_evolve`, `keyed_twin_rendezvous`, `quotient_capture_frame` and
+  `quotient_capture_register` come from the trees of their verdicts; on this tree the checker
+  gives none for them (see "Memset of a double array").
 - **No verdict.** `quotient_capture_composition` runs two rewrites of one parent under quotient
   reconstruction through `Rewriter::apply`, with registration and capture interleaved. It reaches
   the end of `main` (its `HG_HARNESS_CALIBRATE_END` cell is reported), and its RC11 exploration,
@@ -426,10 +449,15 @@ amber, and 11 of the 1053 cases differ from it.
   a memset over integer and pointer types only. The "StepStatistics" geometry zero-initialises
   `double` arrays (`hgcommon/state_alignment_core.hpp:235` and `:240`,
   `hgcommon/state_geometry_core.hpp:1893`, from c7a489ba), and Clang lowers each to a memset.
-  `quotient_capture_register` links that code, and the checker stops on it with "Internal check
-  failed: typ->isIntegerTy() || typ->isPointerTy()" before it explores. The module of
-  `engine_evolve` holds the same memsets. The rows of both in "Weak CAS bounds" are verdicts on
-  the tree before c7a489ba (22 and 23 October).
+  On this tree the checker stops on it with "Internal check failed: typ->isIntegerTy() ||
+  typ->isPointerTy()" before it explores `keyed_twin_rendezvous`, `quotient_capture_register`,
+  `quotient_capture_frame` and `quotient_capture_composition`, and on master 9ae3bdfe it stops
+  the same way on `quotient_capture_register`. The
+  module of `engine_evolve` holds the same memsets, and its transform runs out of memory at
+  13,000 MB before the pass that refuses them runs. The verdicts of these harnesses in this
+  document come from trees before c7a489ba, each named with its row. On this tree no harness
+  checks the twin claim and take (`claim_twin`, `take_twin`), the class-frame capture, or the
+  race between one rewrite's edge and event publication and the other's class claim.
 - **Thread exit.** The checker runs no thread-exit destructors. `JobSlotPool::release_pool`
   (called from `TlsGuard::~TlsGuard`, `job_system/src/job_pool.cpp`) is checked by
   `job_slot_pool_trim_claim`, which calls it on main before its threads start; a release from a

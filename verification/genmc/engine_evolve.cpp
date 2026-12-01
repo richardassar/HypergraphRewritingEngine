@@ -57,8 +57,14 @@
 //
 // MEASURED, default arm. RC11 gave no verdict in 83 minutes (23,548 complete executions, 23,167
 // events each, real rewrites by two workers, no error). The arm's GENMC-ARGS check sequential
-// consistency with 1 context switch; the result at those bounds is the GENMC-BOUND line. The
-// transform needs more than 12,000 MB of address space (run with HG_GENMC_MEM_MB=16000).
+// consistency with 1 context switch. At those bounds, with the setup exempt, on the tree of
+// 23 October: no errors, 846 complete executions, K = 65,985 (docs/VERIFICATION_STATUS.md, Weak
+// CAS bounds). The transform needs more than 12,000 MB of address space (run with
+// HG_GENMC_MEM_MB=16000).
+//
+// THIS TREE. From c7a489ba the module holds memsets over double arrays, which the checker
+// refuses with an internal check (docs/VERIFICATION_STATUS.md, Open items). At 13,000 MB the
+// transform runs out of memory before the pass that refuses them, so this tree gives no verdict.
 #include "hypergraph/hypergraph.hpp"
 #include "hypergraph/parallel_evolution.hpp"
 #include "hypergraph/pattern.hpp"
