@@ -8,8 +8,9 @@
 // its finish.
 //
 // The task and the join are held in the FanIn. Each submitted closure is the FanIn's address and
-// the task index, 16 bytes, which fits std::function's inline buffer, and a submit allocates
-// nothing. A task or join with more than 16 bytes of captures allocates once per run.
+// the task index, 16 bytes. libstdc++'s std::function stores up to 16 bytes inline (the MSVC and
+// libc++ buffers are larger), so a submit allocates nothing on every supported library. Under
+// libstdc++ a task or join with more than 16 bytes of captures allocates once per run.
 //
 // Host only.
 
