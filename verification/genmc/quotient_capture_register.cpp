@@ -4,13 +4,12 @@
 // GENMC-CALIBRATE: -DHG_HARNESS_CALIBRATE_END
 // GENMC-CALIBRATE: -DHG_CALIBRATE_DEDUP_HASH_ONLY
 //
-// GenMC harness: the REGISTRATION half of quotient_capture_composition, at the class claim. Two
-// rewrites of one parent under quotient reconstruction: main does what Rewriter::apply does
-// before the child exists (the edge and vertex allocation, the event id, the produced edge), and
-// each thread then registers its child through create_or_get_canonical_state with the arguments
-// Rewriter::apply passes (Full canonicalisation, the IR hash and the edge-orbit cache filled at
-// creation). The capture half is quotient_capture_frame; the produced edges' publication
-// against a concurrent consumer is causal_in_edge_order's.
+// GenMC harness: the REGISTRATION half of quotient_capture_composition. Two rewrites of one
+// parent under quotient reconstruction, through the real Rewriter::apply, with the class-frame
+// capture deferred (HG_HARNESS_DEFER_QUOTIENT_CAPTURE): each thread allocates its edge and
+// vertex, creates its child through create_or_get_canonical_state (Full canonicalisation, the
+// IR hash and the edge-orbit cache filled at creation) and creates its event. The capture half
+// is quotient_capture_frame.
 //
 // THE SHAPE. The parent is the path v0-v1-v2 (e0, e1); the rule {x,y} -> {y,z} applied to e0
 // and to e1 makes two children that are not isomorphic: {v1->v2, v1->z} (two edges out of v1)
@@ -18,16 +17,24 @@
 // mask is 0, so every state's first probe key is the same key and the two children's class
 // claims meet on it: the collision path of the claim runs under contention.
 //
-// THE PROPERTY. Three raw states; three classes; each child has its canonical hash and its
-// orbit table published.
+// THE PROPERTY. Two events and three raw states; three classes; each child has its canonical
+// hash and its orbit table published.
 //
-// WHAT IS BOUNDED. Sequential consistency with 1 context switch (`--sc --bound=1`). With both
-// Rewriter::apply calls in the threads it gave no verdict in 7,200 s at one spurious failure
-// per execution (RC11 estimate 2^53).
+// WHAT IS BOUNDED. Sequential consistency with 1 context switch (`--sc --bound=1`), one spurious
+// weak-CAS failure per execution, none before the first thread.
+//
+// VERDICTS BY TREE. On the tree of 9 October, with strong CAS: no errors, 2,684 executions in
+// 831 s; RC11 estimate 2^61 executions, 78% of its choices inside the two Rewriter::apply calls.
+// At one spurious failure per execution without the setup exemption, on the tree of 22 October:
+// no verdict in 7,200 s. The bound above has not run on any tree. From c7a489ba the checker
+// stops before it explores ("Internal check failed: typ->isIntegerTy() || typ->isPointerTy()", a
+// memset over a double array; docs/VERIFICATION_STATUS.md, Open items), so this tree gives no
+// verdict and no estimate.
 //
 // CALIBRATED. -DHG_CALIBRATE_DEDUP_HASH_ONLY treats any key hit as a duplicate, so with every
 // first key equal a child joins another state's class and the class count falls below three.
 #include "hypergraph/hypergraph.hpp"
+#include "hypergraph/rewriter.hpp"
 #include "hypergraph/pattern.hpp"
 
 #include <cassert>
@@ -40,41 +47,17 @@ Hypergraph* g_hg;
 StateId g_parent;
 EdgeId g_e0, g_e1;
 VertexId g_v0, g_v1, g_v2;
+RewriteRule g_rule;
 StateId g_child[2];
 
-// One rewrite's child as Rewriter::apply has it when it calls create_or_get_canonical_state.
-struct Child {
-    EdgeId consumed;
-    EdgeId produced;
-    EventId event;
-    EdgeId kept;
-};
-Child g_in[2];
-
-// Rewriter::apply's steps before the child exists, for the rule {x,y} -> {y,z} on `consumed`.
-// Each field is stored on its own: a Child returned by value is stored as two 64-bit words, and
-// the checker resolves a 32-bit read of static memory only against a write of that address and
-// width.
-void prepare(Child& out, EdgeId consumed, VertexId y, EdgeId kept) {
-    EdgeId first = 0;
-    VertexId fresh = 0;
-    g_hg->alloc_edges_and_vertices(1, 1, first, fresh);
-    const EventId ev = g_hg->reserve_event_id();
-    const VertexId vs[2] = {y, fresh};
-    out.consumed = consumed;
-    out.produced = g_hg->create_edge_at(first, vs, 2, ev, 1);
-    out.event = ev;
-    out.kept = kept;
-}
-
 void* rewrite(void* arg) {
-    const Child& c = g_in[reinterpret_cast<long>(arg)];
-    SparseBitset edges;
-    edges.set(c.kept, g_hg->arena());
-    edges.set(c.produced, g_hg->arena());
-    auto r = g_hg->create_or_get_canonical_state(std::move(edges), 1, c.event, g_parent,
-                                                 &c.consumed, 1, &c.produced, 1, 0);
-    g_child[reinterpret_cast<long>(arg)] = r.created_state_id;
+    const long which = reinterpret_cast<long>(arg);
+    Rewriter rw(g_hg);
+    VariableBinding b;
+    RewriteResult r;
+    if (which == 0) { b.bind(0, g_v0); b.bind(1, g_v1); EdgeId m[1] = {g_e0}; r = rw.apply(g_rule, g_parent, m, 1, b, 1); }
+    else            { b.bind(0, g_v1); b.bind(1, g_v2); EdgeId m[1] = {g_e1}; r = rw.apply(g_rule, g_parent, m, 1, b, 1); }
+    g_child[which] = r.raw_state;
     return nullptr;
 }
 }  // namespace
@@ -86,6 +69,7 @@ int main() {
     hg.set_quotient_causal(true);
     hg.set_quotient_reconstruction(true);
     hg.set_canonical_key_mask(0);
+    g_rule = make_rule(0).lhs({0, 1}).rhs({1, 2}).build();
 
     g_v0 = hg.alloc_vertex(); g_v1 = hg.alloc_vertex(); g_v2 = hg.alloc_vertex();
     g_e0 = hg.create_edge({g_v0, g_v1});
@@ -94,8 +78,6 @@ int main() {
     auto r = hg.create_or_get_canonical_state(std::move(init), 0, INVALID_ID, INVALID_ID, nullptr, 0, nullptr, 0);
     g_parent = r.created_state_id;
     hg.quotient_causal_seed(r.canonical_state_id, 2);
-    prepare(g_in[0], g_e0, g_v1, g_e1);   // {v1->v2, v1->z}: two edges out of v1
-    prepare(g_in[1], g_e1, g_v2, g_e0);   // {v0->v1, v2->z}: two disjoint edges
 
     pthread_t a, b;
     pthread_create(&a, nullptr, rewrite, reinterpret_cast<void*>(0L));
@@ -103,6 +85,7 @@ int main() {
     pthread_join(a, nullptr);
     pthread_join(b, nullptr);
 
+    assert(hg.num_events() == 2);
     assert(hg.num_states() == 3);
     assert(hg.num_canonical_states() == 3 && "a child joined another state's class");
     for (StateId c : g_child) {
