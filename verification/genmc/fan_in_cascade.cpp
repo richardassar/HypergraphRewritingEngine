@@ -52,8 +52,11 @@ void submit(std::function<void()> f) {
     pthread_create(&g_threads[i], nullptr, run_job, new std::function<void()>(std::move(f)));
 }
 
-hgcommon::FanIn g_pool;
-hgcommon::FanIn g_finish;
+// The two FanIns live in main, as a step's live in its Step: a FanIn holds its task and join in
+// std::function members, and a global with a destructor registers it through __cxa_atexit, which
+// the checker cannot execute.
+hgcommon::FanIn* g_pool;
+hgcommon::FanIn* g_finish;
 int g_part[2];
 int g_sum;
 int g_out[2];
@@ -62,7 +65,7 @@ std::atomic<int> g_pool_joins{0};
 std::atomic<int> g_finish_joins{0};
 
 void finish_stage() {
-    g_finish.run(
+    g_finish->run(
         2, submit, [](size_t t) { g_out[t] = g_sum * static_cast<int>(t + 1); },
         [] {
             g_finish_joins.fetch_add(1, std::memory_order_relaxed);
@@ -74,7 +77,11 @@ void finish_stage() {
 }  // namespace
 
 int main() {
-    g_pool.run(
+    hgcommon::FanIn pool;
+    hgcommon::FanIn finish;
+    g_pool = &pool;
+    g_finish = &finish;
+    g_pool->run(
         2, submit, [](size_t t) { g_part[t] = static_cast<int>(t) + 3; },
         [] {
             g_pool_joins.fetch_add(1, std::memory_order_relaxed);
