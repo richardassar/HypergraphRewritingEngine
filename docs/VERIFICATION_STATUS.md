@@ -438,8 +438,9 @@ amber, and 11 of the 1053 cases differ from it.
   `concurrent_map_double_growth_3t` (4 switches) and `key_set_exactly_once_3t` (1 switch). The
   two 3-thread harnesses have RC11 counterparts at two threads. The RC11 figures of
   `engine_evolve`, `keyed_twin_rendezvous`, `quotient_capture_frame` and
-  `quotient_capture_register` come from the trees of their verdicts; on this tree the checker
-  gives none for them (see "Memset of a double array").
+  `quotient_capture_register` come from the trees of their verdicts. On this tree the checker
+  gives none for the last three, and the transform of `engine_evolve` runs out of memory at
+  13,000 MB (see "Memset of a double array").
 - **No verdict.** `quotient_capture_composition` runs two rewrites of one parent under quotient
   reconstruction through `Rewriter::apply`, with registration and capture interleaved. It reaches
   the end of `main` (its `HG_HARNESS_CALIBRATE_END` cell is reported), and its RC11 exploration,

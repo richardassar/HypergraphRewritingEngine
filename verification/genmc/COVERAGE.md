@@ -133,7 +133,8 @@ sequence is the harness's, and the stop-cut and `resume_pending` branches of
   phase (registration, then capture); an interleaving of one rewrite's registration with the
   other's capture is checked by the composition alone, which has no verdict. These RC11 figures
   of engine_evolve, keyed_twin_rendezvous, quotient_capture_frame and quotient_capture_register
-  come from the trees of their verdicts; on this tree the checker gives none for them.
+  come from the trees of their verdicts. On this tree the checker gives none for the last three,
+  and the transform of engine_evolve runs out of memory at 13,000 MB.
 - concurrent_map_double_growth_3t and key_set_exactly_once_3t check sequential consistency with a
   context bound (`--sc --bound`); GenMC's bounding requires `--sc`. They find interleaving
   defects, not weak-memory ones. Their RC11 counterparts are the two-thread harnesses of the same

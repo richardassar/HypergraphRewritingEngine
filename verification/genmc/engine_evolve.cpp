@@ -62,9 +62,10 @@
 // CAS bounds). The transform needs more than 12,000 MB of address space (run with
 // HG_GENMC_MEM_MB=16000).
 //
-// THIS TREE. From c7a489ba the module holds memsets over double arrays, which the checker
-// refuses with an internal check (docs/VERIFICATION_STATUS.md, Open items). At 13,000 MB the
-// transform runs out of memory before the pass that refuses them, so this tree gives no verdict.
+// THIS TREE. From c7a489ba the module holds the memsets over double arrays at which the checker
+// stops keyed_twin_rendezvous and the quotient capture harnesses with an internal check
+// (docs/VERIFICATION_STATUS.md, Open items). At 13,000 MB the transform runs out of memory before
+// that pass prints its first line. No run at 16,000 MB or more has been made on this tree.
 #include "hypergraph/hypergraph.hpp"
 #include "hypergraph/parallel_evolution.hpp"
 #include "hypergraph/pattern.hpp"
