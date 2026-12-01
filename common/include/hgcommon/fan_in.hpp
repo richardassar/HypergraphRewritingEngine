@@ -16,6 +16,7 @@
 #include "hgcommon/namespace.hpp"
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <functional>
 #include <utility>
@@ -32,6 +33,7 @@ public:
     // returned.
     template <class Submit, class Task, class Join>
     void run(size_t n, Submit&& submit, Task task, Join join, bool first_here) {
+        assert(n > 0 && "FanIn::run needs at least one task");
         task_ = std::move(task);
         join_ = std::move(join);
 #if !defined(HG_CALIBRATE_FAN_IN_ARM_LATE)
