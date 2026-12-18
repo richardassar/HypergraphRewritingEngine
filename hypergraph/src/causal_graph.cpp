@@ -142,6 +142,101 @@ void CausalGraph::consume_edges(const CanonicalEdgeKey* keys, const EdgeId* raw_
         add_causal_edge(in_edges[k].producer, consumer, raw_edges[in_edges[k].idx]);
 }
 
+void CausalGraph::consume_raw_edges_direct(const EdgeId* raw_edges, const EventId* creators,
+                                           uint8_t n, EventId consumer) {
+    struct InEdge { EventId producer; EdgeId raw_edge; };
+    InEdge in_edges[hgcommon::MAX_PATTERN_EDGES * hgcommon::MAX_IN_EDGE_PRODUCERS];
+    uint32_t count = 0;
+
+    for (uint8_t i = 0; i < n; ++i) {
+        const EventId creator = creators[i];
+        if (creator != INVALID_ID) {
+            in_edges[count++] = InEdge{creator, raw_edges[i]};
+        } else if (const LockFreeList<EventId>* pl = edge_producers_by_id_->find(raw_edges[i])) {
+            uint32_t met = 0;
+            pl->for_each([&](EventId producer) {
+                if (met < hgcommon::MAX_IN_EDGE_PRODUCERS)
+                    in_edges[count++] = InEdge{producer, raw_edges[i]};
+                ++met;
+            });
+            if (met > hgcommon::MAX_IN_EDGE_PRODUCERS)
+                HG_STAT(in_edge_producers_truncated_.fetch_add(1, std::memory_order_relaxed));
+        }
+    }
+    if (count == 0) return;
+
+    // Insertion sort on the small stack buffer (count <= 16 in raw evolution):
+    // descending producer id preserves reverse-topological arrival for exact online TR.
+    for (uint32_t i = 1; i < count; ++i) {
+        const InEdge key = in_edges[i];
+        uint32_t j = i;
+        while (j > 0) {
+            const InEdge& prev = in_edges[j - 1];
+#if defined(HG_CALIBRATE_IN_EDGE_ORDER_ASCENDING)
+            const bool before = (key.producer != prev.producer)
+                                    ? (key.producer < prev.producer)
+                                    : (key.raw_edge < prev.raw_edge);
+#else
+            const bool before = (key.producer != prev.producer)
+                                    ? (key.producer > prev.producer)
+                                    : (key.raw_edge < prev.raw_edge);
+#endif
+            if (!before) break;
+            in_edges[j] = prev;
+            --j;
+        }
+        in_edges[j] = key;
+    }
+
+    const bool tr = transitive_reduction_enabled_.load(std::memory_order_relaxed);
+    const int slot = counter_slot();
+    const bool single_writer = (slot != kSharedCounterSlot);
+    auto& edge_list = causal_edges_[slot].list;
+    size_t edges_added = 0;
+    size_t pairs_added = 0;
+
+    uint32_t k = 0;
+    while (k < count) {
+        const EventId producer = in_edges[k].producer;
+        uint32_t k_end = k + 1;
+        while (k_end < count && in_edges[k_end].producer == producer) ++k_end;
+
+        if (tr) {
+#if defined(HG_CALIBRATE_TR_NEVER_SKIP)
+            if (false) {
+#else
+            if (is_reachable(producer, consumer)) {
+#endif
+                HG_STAT(num_redundant_edges_skipped_.fetch_add(k_end - k, std::memory_order_relaxed));
+                k = k_end;
+                continue;
+            }
+        }
+
+        EdgeId prev_edge = INVALID_ID;
+        for (uint32_t j = k; j < k_end; ++j) {
+            const EdgeId e = in_edges[j].raw_edge;
+            if (j > k && e == prev_edge) continue;
+            prev_edge = e;
+            const CausalEdge ce(producer, consumer, e);
+            if (single_writer)
+                edge_list.push_single_writer(ce, *arena_);
+            else
+                edge_list.push(ce, *arena_);
+            ++edges_added;
+#ifdef HYPERGRAPH_ENABLE_VISUALIZATION
+            VIZ_EMIT_CAUSAL_EDGE(producer, consumer, e);
+#endif
+        }
+        ++pairs_added;
+        if (tr) preds_.slot(consumer, *arena_).push_single_writer(producer, *arena_);
+        k = k_end;
+    }
+
+    if (edges_added) counter_add(counts_[slot].causal_edges, slot, edges_added);
+    if (pairs_added) counter_add(counts_[slot].causal_event_pairs, slot, pairs_added);
+}
+
 
 
 // =============================================================================
@@ -179,8 +274,13 @@ void CausalGraph::add_causal_edge(EventId producer, EventId consumer, EdgeId edg
     triple_key = hgcommon::avoid_reserved_keys(triple_key);
 
     if (seen_causal_triples_.insert(triple_key)) {
-        causal_edges_[list_worker()].list.push(CausalEdge(producer, consumer, edge), *arena_);
-        count_one(&CountSlot::causal_edges);
+        const int slot = counter_slot();
+        const CausalEdge ce(producer, consumer, edge);
+        if (slot != kSharedCounterSlot)
+            causal_edges_[slot].list.push_single_writer(ce, *arena_);
+        else
+            causal_edges_[slot].list.push(ce, *arena_);
+        counter_add(counts_[slot].causal_edges, slot, 1);
 
 #ifdef HYPERGRAPH_ENABLE_VISUALIZATION
         VIZ_EMIT_CAUSAL_EDGE(producer, consumer, edge);
@@ -188,7 +288,7 @@ void CausalGraph::add_causal_edge(EventId producer, EventId consumer, EdgeId edg
 
         const uint64_t pair_key = causal_pair_key(producer, consumer);
         if (seen_causal_event_pairs_.insert(pair_key)) {
-            count_one(&CountSlot::causal_event_pairs);
+            counter_add(counts_[slot].causal_event_pairs, slot, 1);
             // Record the kept edge in the reduced adjacency once per unique event
             // pair, so preds_ holds no duplicate producers for a consumer.
             if (transitive_reduction_enabled_.load(std::memory_order_relaxed))
@@ -198,14 +298,17 @@ void CausalGraph::add_causal_edge(EventId producer, EventId consumer, EdgeId edg
 }
 
 void CausalGraph::record_reduced_edge(EventId producer, EventId consumer) {
-    // preds_[consumer] is written only by consumer's own thread (invariant 1) and
-    // this runs once per unique event pair, so it holds no duplicate producers.
     preds_.slot(consumer, *arena_).push(producer, *arena_);
 }
 
 void CausalGraph::add_branchial_edge(EventId e1, EventId e2, EdgeId shared) {
-    branchial_edges_[list_worker()].list.push(BranchialEdge(e1, e2, shared), *arena_);
-    count_one(&CountSlot::branchial_edges);
+    const int slot = counter_slot();
+    const BranchialEdge be(e1, e2, shared);
+    if (slot != kSharedCounterSlot)
+        branchial_edges_[slot].list.push_single_writer(be, *arena_);
+    else
+        branchial_edges_[slot].list.push(be, *arena_);
+    counter_add(counts_[slot].branchial_edges, slot, 1);
 
 #ifdef HYPERGRAPH_ENABLE_VISUALIZATION
     VIZ_EMIT_BRANCHIAL_EDGE(e1, e2, 0);

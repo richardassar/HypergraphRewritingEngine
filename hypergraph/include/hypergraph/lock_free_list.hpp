@@ -87,6 +87,16 @@ public:
         return new_node;
     }
 
+    // Single-writer prepend: safe when only one thread ever mutates this list while readers
+    // iterate concurrently via head_.load(acquire). Publishes the node with one release store.
+    template<typename Arena>
+    Node* push_single_writer(const T& value, Arena& arena) {
+        Node* old_head = head_.load(std::memory_order_relaxed);
+        Node* new_node = arena.template create<Node>(value, old_head);
+        head_.store(new_node, std::memory_order_release);
+        return new_node;
+    }
+
     // A push in two parts, for a caller that acts on contention: make_node builds the node, and
     // try_link links it with ONE compare-and-swap, returning false when another push moved the
     // head first. A node that failed to link can be linked into another list with push_node.

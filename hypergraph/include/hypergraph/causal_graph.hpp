@@ -112,21 +112,17 @@ class CausalGraph {
     ConcurrentMap<uint64_t, LockFreeList<EventId>*> state_edge_events_;
 
     // Causal edges (producer -> consumer) and branchial edges (event <-> event with a shared
-    // input), one list per worker on its own cache line: a single list put every recorded edge
-    // of every worker on one compare-and-swap. Read after the run, over all the lists.
+    // input), one slot per arena worker plus a shared fallback slot (kSharedCounterSlot), each
+    // on its own cache line. Owned slots use single-writer release stores; the fallback uses CAS.
     struct alignas(hgcommon::kDestructiveLine) CausalEdgeList { LockFreeList<CausalEdge> list; };
     struct alignas(hgcommon::kDestructiveLine) BranchialEdgeList { LockFreeList<BranchialEdge> list; };
     std::unique_ptr<CausalEdgeList[]> causal_edges_ =
-        std::make_unique<CausalEdgeList[]>(MAX_ARENA_WORKERS);
+        std::make_unique<CausalEdgeList[]>(kCounterSlots);
     std::unique_ptr<BranchialEdgeList[]> branchial_edges_ =
-        std::make_unique<BranchialEdgeList[]>(MAX_ARENA_WORKERS);
-    static int list_worker() {
-        const int w = arena_worker_index();
-        return w >= 0 ? w : 0;
-    }
+        std::make_unique<BranchialEdgeList[]>(kCounterSlots);
     template <typename F>
     void causal_edges_for_each(F&& f) const {
-        for (int i = 0; i < MAX_ARENA_WORKERS; ++i) causal_edges_[i].list.for_each(f);
+        for (int i = 0; i < kCounterSlots; ++i) causal_edges_[i].list.for_each(f);
     }
 
     // Deduplication map for causal edges: hash(producer, consumer, edge) -> true
@@ -283,6 +279,14 @@ public:
     // the online reduction is exact under. keys and raw_edges are parallel, n of each.
     void consume_edges(const CanonicalEdgeKey* keys, const EdgeId* raw_edges, uint8_t n,
                        EventId consumer);
+
+    // Non-quotient direct causal registration: each raw edge carries its immutable creator_event
+    // (or INVALID_ID for initial edges, which fall back to edge_producers_by_id_). Only the
+    // consumer's own thread ever emits causal edges ending at `consumer`, so pairs deduplicate
+    // locally after sorting descending by producer id without touching shared hash tables or
+    // rendezvous fences.
+    void consume_raw_edges_direct(const EdgeId* raw_edges, const EventId* creators, uint8_t n,
+                                  EventId consumer);
 #if HG_ENGINE_STATS
     // Consumed edges whose producer set exceeded MAX_IN_EDGE_PRODUCERS; the surplus producers'
     // causal edges are not recorded.
@@ -347,7 +351,7 @@ public:
     // Iterate over branchial edges
     template<typename Visitor>
     void for_each_branchial_edge(Visitor&& visit) const {
-        for (int i = 0; i < MAX_ARENA_WORKERS; ++i)
+        for (int i = 0; i < kCounterSlots; ++i)
             branchial_edges_[i].list.for_each([&](const BranchialEdge& edge) { visit(edge); });
     }
 
@@ -357,8 +361,8 @@ public:
     // them: each edge is visited once over a sequence of calls. One caller at a time per cursor.
     template<typename Visitor>
     void for_each_branchial_edge_since(BranchialCursor& cursor, Visitor&& visit) const {
-        cursor.resize(MAX_ARENA_WORKERS, nullptr);
-        for (int i = 0; i < MAX_ARENA_WORKERS; ++i)
+        cursor.resize(kCounterSlots, nullptr);
+        for (int i = 0; i < kCounterSlots; ++i)
             cursor[i] = branchial_edges_[i].list.for_each_since(
                 cursor[i], [&](const BranchialEdge& edge) { visit(edge); });
     }

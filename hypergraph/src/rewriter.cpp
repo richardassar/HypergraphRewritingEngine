@@ -179,34 +179,17 @@ Hypergraph::CreateEventResult Rewriter::record_event(EventId event_id, StateId i
 
     const RecordSet rec = hg_->record_set();
 
-    // Full-capture causal: the stable raw edge id is the rendezvous key, so a producer and
-    // any later consumer of the same edge instance meet directly. Under quotient this whole
-    // block is replaced by the online depth-indexed reconstruction driven from
-    // register_quotient_transition above (which is why it is gated off here).
-    //
-    // Skipped entirely when the run does not record causal: the producer map is read by this
-    // rendezvous and by nothing else, so not filling it costs nothing else.
+    // Full-capture causal: every rewrite-created raw edge carries its unique immutable
+    // creator_event written before the child state exists, so the consumer reads creator_event
+    // directly without rendezvous fences or shared deduplication hash tables. Initial edges
+    // (creator_event == INVALID_ID) resolve genesis producers from edge_producers_by_id_.
     if (!hg_->quotient_causal() && rec.causal) {
-    // Register produced edges (set this event as producer). The produced edges live in
-    // the output state; key each by its canonical edge identity so
-    // that, under quotient, every parent producing the same canonical edge orbit meets its
-    // consumers at one rendezvous key -- making the producer set the full, schedule-
-    // independent attribution. Off quotient the key is just the raw edge id.
-    CanonicalEdgeKey produced_keys[MAX_PATTERN_EDGES];
-    hg_->causal_edge_keys(output_state, produced_edges, num_produced, produced_keys);
-    for (uint8_t i = 0; i < num_produced; ++i) {
-        hg_->set_edge_producer(produced_keys[i], event, produced_edges[i]);
+        EventId creators[MAX_PATTERN_EDGES];
+        for (uint8_t i = 0; i < num_matched; ++i) {
+            creators[i] = hg_->get_edge(matched_edges[i]).creator_event;
+        }
+        hg_->causal_graph().consume_raw_edges_direct(matched_edges, creators, num_matched, event);
     }
-
-    // Register this event as a consumer of each consumed edge. The consumed edges live in
-    // input_state; key each by its canonical edge identity so a consumer meets every producer
-    // of that canonical edge, not just the one parent whose raw output became the
-    // representative. The order the in-edges are recorded in is the reduction's business and
-    // is decided in consume_edges.
-    CanonicalEdgeKey consumed_keys[MAX_PATTERN_EDGES];
-    hg_->causal_edge_keys(input_state, matched_edges, num_matched, consumed_keys);
-    hg_->causal_graph().consume_edges(consumed_keys, matched_edges, num_matched, event);
-    }  // end !quotient_causal (full-capture rendezvous)
 
     // Branchial, in two independent recordings. Grouping is by the RAW input state id: two
     // events branch when they consumed a common edge of the SAME actual state, not of a

@@ -212,10 +212,12 @@ TEST(Rewriter, SingleRewrite_CausalTracking) {
     // No causal edge expected since e0 has no producer
     EXPECT_EQ(hg.num_causal_edges(), 0u);
 
-    // The produced edge's producer is this event: a consumer of it meets exactly that.
+    // The produced edge carries this event as its immutable creator_event, and direct raw
+    // consumption emits the causal edge to a downstream consumer.
+    EXPECT_EQ(hg.get_edge(produced).creator_event, result.event);
     {
-        CanonicalEdgeKey k{produced};
-        consume(hg.causal_graph(), k, 9999, produced);
+        EventId creator = hg.get_edge(produced).creator_event;
+        hg.causal_graph().consume_raw_edges_direct(&produced, &creator, 1, 9999);
         auto edges = hg.causal_graph().get_causal_edges();
         ASSERT_EQ(edges.size(), 1u);
         EXPECT_EQ(edges[0].producer, result.event);
@@ -400,10 +402,11 @@ TEST(Rewriter, TwoEdgeRule_CausalTracking) {
     EXPECT_EQ(pedge.vertices[0], v0);
     EXPECT_EQ(pedge.vertices[1], v2);
 
-    // Producer should be set
+    // Producer is recorded on the produced edge and resolved directly on consumption.
+    EXPECT_EQ(pedge.creator_event, result.event);
     {
-        CanonicalEdgeKey k{produced};
-        consume(hg.causal_graph(), k, 9999, produced);
+        EventId creator = pedge.creator_event;
+        hg.causal_graph().consume_raw_edges_direct(&produced, &creator, 1, 9999);
         bool met = false;
         for (const auto& e : hg.causal_graph().get_causal_edges())
             if (e.consumer == 9999 && e.producer == result.event) met = true;
