@@ -189,6 +189,8 @@ struct EvolveInput {
     uint64_t keyed_sum_mask = ~uint64_t{0};
     // EngineConfig::l2_persist_limit ("Tuning" -> GPUL2Persist).
     uint64_t l2_persist_limit = ~uint64_t{0};
+    // Skip DeviceEvent and event_consumed PCIe readback when only scalar counts are needed.
+    bool readback_events = true;
 };
 
 // One (class, depth) point of the multiplicity count: m raw states of the class at the depth.
@@ -436,6 +438,8 @@ struct EvolveResult {
 
     uint32_t frame_alignments = 0;
     uint32_t frame_align_failures = 0;
+    // Device event counter snapshot, populated even when readback_events is false.
+    uint32_t raw_event_count = 0;
 
     // The number a caller is told, mirroring the host's Hypergraph::observable_num_events.
     // Off the reconstruction route an event that lost a signature slot carries the winner's id,

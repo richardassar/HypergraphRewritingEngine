@@ -525,8 +525,11 @@ __device__ void held_select_step(const DeviceState& ds, uint32_t s,
     }
     __syncthreads();
     // The order, by bucket: bucket % 32 is a lane's. A full bucket leaves the entry to thread 0.
+    // Every lane reads sel.rank[i - start] before the owning lane may set bit 31 on failure, so
+    // independent thread scheduling cannot expose the failure flag as a slot index to another lane.
     for (uint32_t i = start; i < n; ++i) {
         const uint64_t v = sel.rank[i - start];
+        __syncwarp();
         if (v == kNoSet) continue;
         DeviceHeldSet& set = c.sets[v >> 32];
         const uint32_t slot = static_cast<uint32_t>(v);
@@ -1019,7 +1022,8 @@ __device__ ExactHashStatus state_key_device(const DeviceState& ds, StateId sid,
                                             bool want_orbits = false,
                                             uint32_t** out_form = nullptr,
                                             uint32_t* out_form_words = nullptr,
-                                            Par par = Par{}) {
+                                            Par par = Par{},
+                                            uint32_t max_depth_cap = 0u) {
     if (out_form) { *out_form = nullptr; *out_form_words = 0; }
     switch (mode) {
         case CanonicalizationMode::None:
@@ -1034,7 +1038,7 @@ __device__ ExactHashStatus state_key_device(const DeviceState& ds, StateId sid,
         default:
             return state_exact_hash_device(ds, sid, arena, slot, slot_words, out_key,
                                            want_ranks, want_orbits, out_form, out_form_words,
-                                           par);
+                                           par, max_depth_cap);
     }
 }
 
@@ -1520,14 +1524,11 @@ __global__ void k_persistent_match_rewrite(
     }
 }
 
-// The records a batch claims: up to kBatchRecords, and up to 32 once the block has found work in
-// kDeepStreak consecutive iterations. A batch's children are canonicalised on tiles of
-// min(kMaxTile, the largest power of two at most 32 / records) lanes: 32 records run one per
-// lane, which pays when every block is busy; a block coming off idle keeps tiles, whose children
-// finish sooner.
+// Batching constants: once a block has consecutive work (kBatchBusyStreak) and readable records
+// reach ds.lane_backlog, it claims up to kBatchRecords (or all 32 when backlog is deep) and
+// runs one record per lane with IrSerial in two waves: Wave 1 runs depth-1-only inside the
+// block's region, and Wave 2 completes any non-discrete states using the full region.
 constexpr uint32_t kBatchRecords = 8;
-constexpr uint32_t kDeepStreak = 16;
-constexpr uint32_t kMaxTile = 4;
 // A child whose twin has not published waits on it (keyed_take_twin) when it has more than this
 // many edges; a smaller child runs its own IR, which costs less than the wait.
 constexpr uint32_t kFollowEdges = 32;
@@ -1538,15 +1539,16 @@ constexpr uint32_t kBatchBusyStreak = 2;
 
 // A rewritten child's canonical identity: its hash (IR, or a twin's through keyed rewrites), its
 // class claim, the published hash and exact hash, and its event's signature. One body for a child
-// canonicalised by a batch tile (IrTile) and by the whole warp (IrWarpAll, a single record): par.leader() runs the claims, and what the caller branches on crosses to every
-// lane.
+// canonicalised by a batch lane (IrSerial) and by the whole warp (IrWarpAll, a single record):
+// par.leader() runs the claims, and what the caller branches on crosses to every lane.
 struct ChildIdentity {
     StateId canonical = INVALID_ID;
     StateId rep = INVALID_ID;   // the class representative under Full and Automatic states
     bool fresh = false;
-    bool capture = false;   // the event's class-frame capture runs (qe_capture_expansion)
-    bool ok = false;        // the child has a hash; its identity and depth are registered
-    bool deferred = false;  // the child waits on a twin (kFollowing): its record is not done yet
+    bool capture = false;     // the event's class-frame capture runs (qe_capture_expansion)
+    bool ok = false;          // the child has a hash; its identity and depth are registered
+    bool deferred = false;    // the child waits on a twin (kFollowing): its record is not done yet
+    bool needs_deep = false;  // Wave 1 depth-1 pass hit IR_NEED_DEPTH; complete in Wave 2
 };
 
 // A RecordEntry's work, on the calling block's IR scratch: the state's IR canonical form
@@ -1592,16 +1594,16 @@ __device__ __forceinline__ ChildIdentity canonicalise_child(
         uint64_t& slot_words, DedupMap::DeviceView dedup_map, DedupMap::DeviceView exact_map,
         DedupMap::DeviceView event_map, typename Pool<uint32_t>::DeviceView forms,
         typename RingBuffer<uint32_t>::DeviceView ready, WorkLogView<RecordEntry>& records,
-        unsigned long long& acc_irkey, unsigned long long& acc_evkey, Par par) {
+        unsigned long long& acc_irkey, unsigned long long& acc_evkey, Par par,
+        uint32_t wave_mode = 0u) {
     const unsigned long long t1 = clock64();
-    // Keyed rewrites (keyed.hpp): a child whose token set an earlier state holds takes that
-    // state's canonical results and skips its IR, or, when they are not published yet and the child
-    // is large (kFollowEdges), waits on that state and is completed from `ready`. One thread
-    // checks; the verdict crosses.
+    // wave_mode: 0 = full single-pass, 1 = Wave 1 depth-1 fast path (no pool spill; returns
+    // needs_deep on kDepthExceeded without closing followers), 2 = Wave 2 deep completion
+    // (keyed_take_twin already ran in Wave 1).
     uint64_t twin_h = 0;
     StateId twin_rep = INVALID_ID;
     uint32_t twin = static_cast<uint32_t>(TwinResult::kNone);
-    if (keyed != 0 && par.leader()) {
+    if (wave_mode != 2u && keyed != 0 && par.leader()) {
         const bool may_follow = ds.state_edge_slices[sid].count > kFollowEdges;
         twin = static_cast<uint32_t>(keyed_take_twin(ds, sid, parent, evt, keyed, arena, slot,
                                                      slot_words, need_ranks, want_orbits,
@@ -1616,14 +1618,21 @@ __device__ __forceinline__ ChildIdentity canonicalise_child(
         return out;
     }
 
+    const uint32_t depth_cap = (wave_mode == 1u) ? 1u : 0u;
     uint64_t h = 0;
     uint32_t* form = nullptr;
     uint32_t form_words = 0;
     ExactHashStatus key_st = ExactHashStatus::kOk;
     if (!twin)
         key_st = state_key_device(ds, sid, state_mode, arena, slot, slot_words, h, need_ranks,
-                                  want_orbits, &form, &form_words, par);
+                                  want_orbits, &form, &form_words, par, depth_cap);
     if (par.leader()) acc_irkey += clock64() - t1;
+
+    if (wave_mode == 1u && key_st == ExactHashStatus::kDepthExceeded) {
+        ChildIdentity out;
+        out.needs_deep = true;
+        return out;
+    }
 
     // The exact isomorphism hash is a different question from the mode's key and coincides with
     // it only in Full. Computed only when an event identity or a transition key will read it.
@@ -1638,7 +1647,12 @@ __device__ __forceinline__ ChildIdentity canonicalise_child(
     if (!twin && key_st == ExactHashStatus::kOk && need_exact && !defer_exact &&
         state_mode != CanonicalizationMode::Full)
         ex_st = state_exact_hash_device(ds, sid, arena, slot, slot_words, exact, need_ranks,
-                                        false, &eform, &eform_words, par);
+                                        false, &eform, &eform_words, par, depth_cap);
+    if (wave_mode == 1u && ex_st == ExactHashStatus::kDepthExceeded) {
+        ChildIdentity out;
+        out.needs_deep = true;
+        return out;
+    }
 
     uint32_t canonical = INVALID_ID, rep = INVALID_ID, fresh = 0, capture = 0, ok = 0;
     // "StepStatistics": whether this state created its class's record.
@@ -2023,8 +2037,8 @@ __global__ void k_persistent_evolve(
     __shared__ uint32_t claimed;         // the first record the block claimed
     __shared__ uint32_t claimed_count;   // how many, up to 32
     __shared__ uint32_t claimed_more;    // records 2..claimed_count, consecutive from here
-    // Each tile's IR scratch for the children it canonicalises (a batch's tiles, IrTile), claimed
-    // from the arena on first use and grown by grow_ir_slot.
+    // Each lane's IR scratch slice for Wave 1 of a batch (IrSerial), carved from the block's
+    // region per claim.
     __shared__ uint32_t* tile_slot[32];
     __shared__ uint64_t  tile_slot_words[32];
     __shared__ uint32_t child_sid;
@@ -2133,12 +2147,12 @@ __global__ void k_persistent_evolve(
 
     for (;;) {
         // Rewrite first: it drains what matching produced, and letting the pool run ahead
-        // unboundedly is what makes it overflow. A block claims one record; when the IR slots of
-        // more children like it fit the block's region (ir_slot_shape at max_edge_arity),
+        // unboundedly is what makes it overflow. A block claims one record; when the depth-1 IR
+        // slots of more children like it fit the block's region (ir_slot_shape at max_edge_arity),
         // ds.lane_backlog records are readable and the block found work in its last
         // kBatchBusyStreak iterations, it claims up to kBatchRecords - 1 more in one exchange, or
-        // 31 after kDeepStreak. A short burst spreads over the grid. The record is read only after
-        // it is claimed.
+        // 31 when readable records reach 4 * ds.lane_backlog. A short burst spreads over the grid.
+        // The record is read only after it is claimed.
         if (threadIdx.x == 0) {
             claimed = claim_next_record(consume_cursor, found);
             claimed_count = 0;
@@ -2151,19 +2165,17 @@ __global__ void k_persistent_evolve(
                 const DeviceRule& rule = rules[generation ? 0u : r.rule_id];
                 const uint32_t child = ds.state_edge_slices[r.state_id].count +
                                        (generation ? 0u : rule.num_rhs_edges - rule.num_lhs_edges);
-                // As many records as tiles whose child's IR slot fits a share of the region.
+                // Size batch capacity for the depth-1 root-only slot: discrete states complete
+                // in Wave 1 inside their share of region_words, and non-discrete states complete
+                // in Wave 2 over the whole region.
                 const uint64_t need =
-                    ir_slot_shape(child, child * ds.max_edge_arity, ds.ir_depth, ds.ir_generators)
-                        .stride();
+                    ir_slot_shape(child, child * ds.max_edge_arity, 1u, 0u).stride();
                 const uint64_t fit = need ? region_words / need : 32u;
                 if (fit > 1u && busy_streak >= kBatchBusyStreak && ds.generational == 0u) {
-                    const bool deep = busy_streak >= kDeepStreak;
-                    // Below the backlog a short burst is spread over the grid, where a batch
-                    // would leave the other blocks idle (lane_backlog_of).
                     const uint32_t backlog = ds.lane_backlog;
-                    const auto more = [fit, deep, backlog](uint32_t, uint32_t available) {
+                    const auto more = [fit, backlog](uint32_t, uint32_t available) {
                         if (available < backlog) return 0u;
-                        const uint64_t cap = deep ? 32u : kBatchRecords;
+                        const uint64_t cap = (available >= backlog * 4u) ? 32u : kBatchRecords;
                         return static_cast<uint32_t>((fit < cap ? fit : cap) - 1u);
                     };
                     claimed_count += claim_next_records(consume_cursor, found, more, claimed_more);
@@ -2246,26 +2258,19 @@ __global__ void k_persistent_evolve(
                 if (lane == 0) waiting = id.deferred ? 1u : 0u;
                 __syncthreads();
             } else {
-                // A BATCH: a record per tile of T lanes (kMaxTile). The tile's leader applies it,
-                // and the tile copies and canonicalises the child (IrTile) in its share of the
-                // block's region.
-                // The class-frame captures (every lane together) and the identity and depth
-                // registration (thread 0: the walk's frames are per block) then run child by
-                // child.
-                const uint32_t fair = 1u << (31u - __clz(32u / claimed_count));
-                const uint32_t T = fair < kMaxTile ? fair : kMaxTile;
-                const IrTile Tile{T};
-                const uint32_t tile = lane / T;
-                const bool tlead = (lane & (T - 1u)) == 0u;
+                // A BATCH: one record per active lane using zero-sync IrSerial in two waves:
+                // Wave 0 applies the rewrite and copies kept edges per lane; Wave 1 runs depth-1
+                // IR inside each lane's slice of region_words; Wave 2 completes any non-discrete
+                // states over the full region_words without spilling pool_v.
+                const bool active = lane < claimed_count;
                 StateId sid = INVALID_ID, parent = INVALID_ID;
                 EventId evt = INVALID_ID;
                 uint32_t cstep = 0, keyed = 0, rule = 0, pstep = 0;
-                KeptCopy kept{};
                 {
                     const unsigned long long t0 = clock64();
-                    if (tlead && tile < claimed_count) {
-                        const MatchRecord& rec =
-                            found.at(tile == 0 ? claimed : claimed_more + tile - 1u);
+                    if (active) {
+                        const uint32_t ridx = lane == 0 ? claimed : claimed_more + lane - 1u;
+                        const MatchRecord& rec = found.at(ridx);
                         await_match(rec);
                         if (lane == 0) acc_wait += clock64() - t0;
                         parent = rec.state_id;
@@ -2277,60 +2282,117 @@ __global__ void k_persistent_evolve(
                         const AppliedMatch a = apply_one_match(
                             ds, rules, rec, cstep, phase_cycles ? phase_cycles + 5 : nullptr);
                         sid = a.state;
-                        record_path_cost(ds, tile == 0 ? claimed : claimed_more + tile - 1u,
-                                         a.state);
+                        record_path_cost(ds, ridx, a.state);
                         evt = a.event;
                         keyed = a.keyed;
-                        kept = a.kept;
                         held_hand_on(ds, rec, a);
+                        if (sid != INVALID_ID) {
+                            copy_kept_edges(ds, a.kept, hgcommon::IrSerial{});
+                            // Publish the child's edge slice device-wide before Wave 1 can claim
+                            // its class or enqueue it for another block's state-record worker.
+                            __threadfence();
+                        }
                     }
                     if (lane == 0) acc_rewrite += clock64() - t0;
                 }
                 __syncwarp();
-                // The tile leader's child on every lane of its tile.
-                sid = __shfl_sync(0xFFFFFFFFu, sid, 0, T);
-                evt = __shfl_sync(0xFFFFFFFFu, evt, 0, T);
-                parent = __shfl_sync(0xFFFFFFFFu, parent, 0, T);
-                keyed = __shfl_sync(0xFFFFFFFFu, keyed, 0, T);
-                cstep = __shfl_sync(0xFFFFFFFFu, cstep, 0, T);
-                kept.src_offset = __shfl_sync(0xFFFFFFFFu, kept.src_offset, 0, T);
-                kept.src_count = __shfl_sync(0xFFFFFFFFu, kept.src_count, 0, T);
-                kept.dst_offset = __shfl_sync(0xFFFFFFFFu, kept.dst_offset, 0, T);
-                kept.n_consumed = __shfl_sync(0xFFFFFFFFu, kept.n_consumed, 0, T);
-                #pragma unroll
-                for (uint32_t i = 0; i < kMaxPatternEdges; ++i)
-                    kept.consumed[i] = __shfl_sync(0xFFFFFFFFu, kept.consumed[i], 0, T);
-                if (sid != INVALID_ID) copy_kept_edges(ds, kept, Tile);
 
                 const unsigned long long t1 = clock64();
                 ChildIdentity id{};
-                if (sid != INVALID_ID)
+                if (active && sid != INVALID_ID) {
+                    uint32_t* my_slot = tile_slot[lane];
+                    uint64_t  my_words = tile_slot_words[lane];
                     id = canonicalise_child(ds, sid, evt, 1u, parent, keyed, state_mode, event_keys,
                                             need_ranks, need_exact, exact_for_records,
                                             ds.state_edge_orbit != nullptr, dedup, arena,
-                                            tile_slot[tile], tile_slot_words[tile], dedup_map,
+                                            my_slot, my_words, dedup_map,
                                             exact_map, event_map, forms, ready, ev.records,
-                                            acc_irkey, acc_evkey, Tile);
+                                            acc_irkey, acc_evkey, hgcommon::IrSerial{},
+                                            /*wave_mode=*/1u);
+                }
+                __syncwarp();
+
+                // Wave 2: non-discrete states that need depth > 1 (or exceeded the compact share).
+                uint32_t deep_mask = __ballot_sync(0xFFFFFFFFu, active && id.needs_deep);
+                if (deep_mask != 0u) {
+                    uint32_t* region = regions + size_t(blockIdx.x) * region_words;
+                    uint32_t max_e = (active && id.needs_deep) ? ds.state_edge_slices[sid].count : 0u;
+                    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                        const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, max_e, off);
+                        if (other > max_e) max_e = other;
+                    }
+                    const uint64_t deep_need =
+                        ir_slot_shape(max_e, max_e * ds.max_edge_arity, ds.ir_depth,
+                                      ds.ir_generators)
+                            .stride();
+                    const uint32_t deep_fit =
+                        deep_need ? static_cast<uint32_t>(region_words / deep_need) : 32u;
+                    if (deep_fit >= 2u) {
+                        const uint32_t wave_w = deep_fit < 32u ? deep_fit : 32u;
+                        while (deep_mask != 0u) {
+                            const uint32_t my_bit = 1u << lane;
+                            const uint32_t rank_in_deep = __popc(deep_mask & (my_bit - 1u));
+                            const uint32_t rem = __popc(deep_mask);
+                            const uint32_t wave_cnt = rem < wave_w ? rem : wave_w;
+                            if ((deep_mask & my_bit) != 0u && rank_in_deep < wave_w) {
+                                const uint32_t dshare = (region_words / wave_cnt) & ~1u;
+                                uint32_t* dslot = region + size_t(rank_in_deep) * dshare;
+                                uint64_t  dwords = dshare;
+                                id = canonicalise_child(
+                                    ds, sid, evt, 1u, parent, keyed, state_mode, event_keys,
+                                    need_ranks, need_exact, exact_for_records,
+                                    ds.state_edge_orbit != nullptr, dedup, arena, dslot, dwords,
+                                    dedup_map, exact_map, event_map, forms, ready, ev.records,
+                                    acc_irkey, acc_evkey, hgcommon::IrSerial{}, /*wave_mode=*/2u);
+                            }
+                            __syncwarp();
+                            for (uint32_t k = 0; k < wave_cnt; ++k) deep_mask &= deep_mask - 1u;
+                        }
+                    } else {
+                        for (; deep_mask != 0u; deep_mask &= deep_mask - 1u) {
+                            const uint32_t c = __ffs(deep_mask) - 1u;
+                            const StateId csid = __shfl_sync(0xFFFFFFFFu, sid, c);
+                            const EventId cevt = __shfl_sync(0xFFFFFFFFu, evt, c);
+                            const StateId cparent = __shfl_sync(0xFFFFFFFFu, parent, c);
+                            const uint32_t ckeyed = __shfl_sync(0xFFFFFFFFu, keyed, c);
+                            if (lane == 0) { ir_slot = region; ir_slot_words = region_words; }
+                            __syncwarp();
+                            const ChildIdentity cid = canonicalise_child(
+                                ds, csid, cevt, 1u, cparent, ckeyed, state_mode, event_keys,
+                                need_ranks, need_exact, exact_for_records,
+                                ds.state_edge_orbit != nullptr, dedup, arena, ir_slot,
+                                ir_slot_words, dedup_map, exact_map, event_map, forms, ready,
+                                ev.records, acc_irkey, acc_evkey, IrWarpAll{}, /*wave_mode=*/2u);
+                            if (lane == c) id = cid;
+                            __syncwarp();
+                        }
+                    }
+                }
+                // Publish each active lane's edge/hash writes device-wide before lane 0 registers
+                // the children or the warp captures class-frame expansions.
+                if (active && sid != INVALID_ID) __threadfence();
                 __syncwarp();
 
                 // The class frame's match record (qe_capture_expansion), every lane together,
                 // child by child. The block's slice of the survivor scratch is indexed by blockIdx.
-                for (uint32_t caps = __ballot_sync(0xFFFFFFFFu, tlead && id.capture); caps;
-                     caps &= caps - 1u) {
-                    const uint32_t c = __ffs(caps) - 1u;
-                    const unsigned long long s3 = (lane == 0) ? clock64() : 0;
-                    qe_capture_expansion(ds, qe, __shfl_sync(0xFFFFFFFFu, parent, c),
-                                         __shfl_sync(0xFFFFFFFFu, sid, c),
-                                         __shfl_sync(0xFFFFFFFFu, evt, c),
-                                         __shfl_sync(0xFFFFFFFFu, rule, c),
-                                         __shfl_sync(0xFFFFFFFFu, pstep, c), blockIdx.x,
-                                         surv_shared);
-                    if (lane == 0) acc_qe += clock64() - s3;
-                    __syncthreads();
+                if (qe.enabled) {
+                    for (uint32_t caps = __ballot_sync(0xFFFFFFFFu, active && id.capture); caps;
+                         caps &= caps - 1u) {
+                        const uint32_t c = __ffs(caps) - 1u;
+                        const unsigned long long s3 = (lane == 0) ? clock64() : 0;
+                        qe_capture_expansion(ds, qe, __shfl_sync(0xFFFFFFFFu, parent, c),
+                                             __shfl_sync(0xFFFFFFFFu, sid, c),
+                                             __shfl_sync(0xFFFFFFFFu, evt, c),
+                                             __shfl_sync(0xFFFFFFFFu, rule, c),
+                                             __shfl_sync(0xFFFFFFFFu, pstep, c), blockIdx.x,
+                                             surv_shared);
+                        if (lane == 0) acc_qe += clock64() - s3;
+                        __syncthreads();
+                    }
                 }
 
                 // Identity, then depth (register_child), child by child on thread 0.
-                for (uint32_t oks = __ballot_sync(0xFFFFFFFFu, tlead && id.ok); oks;
+                for (uint32_t oks = __ballot_sync(0xFFFFFFFFu, active && id.ok); oks;
                      oks &= oks - 1u) {
                     const uint32_t c = __ffs(oks) - 1u;
                     const StateId ccanon = __shfl_sync(0xFFFFFFFFu, id.canonical, c);
@@ -2341,16 +2403,15 @@ __global__ void k_persistent_evolve(
                     const uint32_t ccstep = __shfl_sync(0xFFFFFFFFu, cstep, c);
                     if (lane == 0) {
                         const uint64_t s4 = clock64();
-                        const uint32_t ctile = c / T;
                         register_child(ds, ev, sess, csid, cparent, ccanon, cfresh, ccstep,
                                        max_steps, dedup, state_mode, crep,
-                                       &found.at(ctile == 0 ? claimed : claimed_more + ctile - 1u));
+                                       &found.at(c == 0 ? claimed : claimed_more + c - 1u));
                         acc_dedup += clock64() - s4;
                     }
                     __syncwarp();
                 }
                 if (lane == 0) acc_canon += clock64() - t1;
-                const uint32_t w = __popc(__ballot_sync(0xFFFFFFFFu, tlead && id.deferred));
+                const uint32_t w = __popc(__ballot_sync(0xFFFFFFFFu, active && id.deferred));
                 if (lane == 0) waiting = w;
                 __syncthreads();
             }

@@ -71,9 +71,21 @@ __device__ bool flatten_state(const DeviceState& ds, StateId sid, uint32_t* slot
             if (!ok) break;
         }
 
-        // Renumbering by the shared rule (hgcommon::ir_renumber_encounter). verts_local is sized
-        // cap_verts = total_occ + 1, so it holds one word per occurrence as the helper's scratch.
-        if (ok) n_verts = hgcommon::ir_renumber_encounter(ev, total_occ, verts_local);
+        // Renumbering by the shared rule (hgcommon::ir_renumber_encounter_hashed when the
+        // aligned scratch tail holds the hash table, else ir_renumber_encounter). Both produce
+        // the exact same first-appearance numbering.
+        if (ok) {
+            uint32_t* scratch_base = slot + shape.ea_words() + shape.eoff_words()
+                                   + shape.cap_occs + shape.cap_verts + shape.rank_words();
+            const uint32_t tw = hgcommon::ir_renumber_table_words(total_occ);
+            if (2ull * tw + 2ull <= shape.scratch_words()) {
+                uint64_t* ht = reinterpret_cast<uint64_t*>(
+                    (reinterpret_cast<uintptr_t>(scratch_base) + 7u) & ~uintptr_t(7u));
+                n_verts = hgcommon::ir_renumber_encounter_hashed(ev, total_occ, ht, tw);
+            } else {
+                n_verts = hgcommon::ir_renumber_encounter(ev, total_occ, verts_local);
+            }
+        }
     }
     par.sync();
     ok        = par.bcast(ok);
@@ -110,7 +122,18 @@ __device__ bool flatten_cursor(const Cursor& start, uint32_t* slot, const IrSlot
                 ev[total_occ++] = v[p];
             }
         }
-        if (ok) n_verts = hgcommon::ir_renumber_encounter(ev, total_occ, verts_local);
+        if (ok) {
+            uint32_t* scratch_base = slot + shape.ea_words() + shape.eoff_words()
+                                   + shape.cap_occs + shape.cap_verts + shape.rank_words();
+            const uint32_t tw = hgcommon::ir_renumber_table_words(total_occ);
+            if (2ull * tw + 2ull <= shape.scratch_words()) {
+                uint64_t* ht = reinterpret_cast<uint64_t*>(
+                    (reinterpret_cast<uintptr_t>(scratch_base) + 7u) & ~uintptr_t(7u));
+                n_verts = hgcommon::ir_renumber_encounter_hashed(ev, total_occ, ht, tw);
+            } else {
+                n_verts = hgcommon::ir_renumber_encounter(ev, total_occ, verts_local);
+            }
+        }
     }
     par.sync();
     ok        = par.bcast(ok);
@@ -229,7 +252,8 @@ __device__ ExactHashStatus exact_hash_from(const Source& src, uint32_t ir_depth,
                                            uint32_t*& slot, uint64_t& slot_words,
                                            uint64_t& out_hash, bool ranks, bool orbits,
                                            uint32_t** out_form, uint32_t* out_form_words,
-                                           ExactHashSpans& spans, Par par, bool sym) {
+                                           ExactHashSpans& spans, Par par, bool sym,
+                                           uint32_t max_depth_cap = 0u) {
     if (out_form) { *out_form = nullptr; *out_form_words = 0; }
     // Measure this source: exact counts, not a bound. Occurrences are summed rather than taken
     // as edges * kMaxArity, which is 8x loose on the arity-2 edges real rules produce.
@@ -242,10 +266,24 @@ __device__ ExactHashStatus exact_hash_from(const Source& src, uint32_t ir_depth,
         return ExactHashStatus::kOk;
     }
 
-    IrSlotShape shape = ir_slot_shape(n_edges, total_occ, ir_depth, ir_generators);
+    // When the caller supplies a pre-sliced region slot (slot != nullptr) or requests a
+    // depth-1-only pass (max_depth_cap == 1), start with the root-only (depth=1, generators=0)
+    // shape so discrete states run inside the compact slot without claiming deep search scratch.
+    const bool depth1_only = (max_depth_cap == 1u);
+    const bool has_slot = par.bcast(par.leader() && slot != nullptr ? 1u : 0u) != 0u;
+    const bool depth1_first = depth1_only || has_slot;
+    IrSlotShape shape = depth1_first
+        ? ir_slot_shape(n_edges, total_occ, 1u, 0u)
+        : ir_slot_shape(n_edges, total_occ, ir_depth, ir_generators);
 
     const uint64_t need = shape.stride();
-    if (!grow_ir_slot(arena, slot, slot_words, need, par)) return ExactHashStatus::kArenaExhausted;
+    if (depth1_only) {
+        if (par.bcast(par.leader() && need <= slot_words ? 1u : 0u) == 0u)
+            return ExactHashStatus::kDepthExceeded;
+    } else {
+        if (!grow_ir_slot(arena, slot, slot_words, need, par))
+            return ExactHashStatus::kArenaExhausted;
+    }
 
     // The slot's layout follows from the shape alone, so the rank/slot/orbit spans can be
     // addressed before the flattening runs and filled by that same pass.
@@ -279,45 +317,44 @@ __device__ ExactHashStatus exact_hash_from(const Source& src, uint32_t ir_depth,
                                            par, sym);
     };
     hgcommon::IrResult r = run_at(1);
-    if (r.status == hgcommon::IR_NEED_DEPTH && shape.depth > 1) r = run_at(shape.depth);
-    // THE HOST ESCALATES DEPTH WITHIN THE CALL; THE DEVICE MUST TOO.
-    //
-    // The host tries the rungs of hgcommon::ir_depth_ladder per state. The device tried
-    // only {1, ds.ir_depth} and, past that, returned kDepthExceeded -- which is classed retryable,
-    // so the WRAPPER answered by doubling the config and RE-RUNNING THE ENTIRE EVOLUTION, up to
-    // seven attempts. One state needing a deeper search therefore re-does every other state's
-    // work, repeatedly.
-    //
-    // Observed directly on disc-l3a2g2r2: at depth 4 the run reports "overflow on IR search depth
-    // (retryable: grow config) -- retrying (attempt 2/7)" and completes; at depth 5 the same
-    // restart loop is what the run never gets out of, with each attempt larger than the last.
-    //
-    // The slot is the reason this was not simply a bigger constant: the arena slot was sized from
-    // shape.depth, so going deeper needs a bigger slot. Re-shape, re-claim, re-flatten, retry --
-    // paid only by the states that actually need it, which are rare.
-    // Deeper rungs: the shipped default, then the true bound (a search individualises at most
-    // one vertex per level, so n_verts + 1 admits every state -- the host ladder matches).
-    const uint32_t deep_rungs[2] = {hgcommon::IR_MAX_DEPTH_DEFAULT, n_verts + 1};
-    for (uint32_t ri = 0; ri < 2 && r.status == hgcommon::IR_NEED_DEPTH; ++ri) {
-        if (deep_rungs[ri] <= shape.depth) continue;
-        IrSlotShape deep = shape;
-        deep.depth = deep_rungs[ri];
-        const uint64_t deep_need = deep.stride();
-        // The state is flattened again below, so a slot that already holds deep_need is reused.
-        // A refused slot is an arena overflow: grow-and-retry grows ir_arena_share_words.
-        if (!grow_ir_slot(arena, slot, slot_words, deep_need, par))
-            return ExactHashStatus::kArenaExhausted;
-        shape = deep;
-        rank_buf = slot + shape.ea_words() + shape.eoff_words()
-                 + shape.cap_occs + shape.cap_verts;
-        flat_to_slot = rank_buf + shape.cap_edges;
-        orbit_buf = flat_to_slot + shape.cap_edges;
-        scratch = orbit_buf + shape.cap_edges;
-        form_buf = scratch + shape.scratch_words();
-        if (!src.flatten(slot, shape, ea, eoff, ev, fn_edges, n_verts, fn_occ, verts_local,
-                         (ranks || orbits) ? flat_to_slot : nullptr, par))
-            return ExactHashStatus::kMalformedState;
-        r = run_at(shape.depth);
+    if (depth1_only) {
+        if (r.status == hgcommon::IR_NEED_DEPTH || r.status == hgcommon::IR_NEED_GENERATORS)
+            return ExactHashStatus::kDepthExceeded;
+    } else {
+        if (r.status == hgcommon::IR_NEED_DEPTH && shape.depth > 1) r = run_at(shape.depth);
+        // Escalate through {ir_depth, IR_MAX_DEPTH_DEFAULT, n_verts + 1} with ir_generators on
+        // states that need deeper individualization search.
+        const uint32_t deep_rungs[3] = {ir_depth, hgcommon::IR_MAX_DEPTH_DEFAULT, n_verts + 1};
+        for (uint32_t ri = 0;
+             ri < 3 && (r.status == hgcommon::IR_NEED_DEPTH ||
+                        (r.status == hgcommon::IR_NEED_GENERATORS &&
+                         shape.generators < ir_generators));
+             ++ri) {
+            uint32_t target_d = deep_rungs[ri];
+            if (target_d <= shape.depth && shape.generators >= ir_generators) continue;
+            if (target_d < shape.depth) target_d = shape.depth;
+            IrSlotShape deep = shape;
+            deep.depth = target_d;
+            deep.generators = ir_generators;
+            const uint64_t deep_need = deep.stride();
+            uint32_t* prev_slot = slot;
+            if (!grow_ir_slot(arena, slot, slot_words, deep_need, par))
+                return ExactHashStatus::kArenaExhausted;
+            const bool moved = par.bcast(par.leader() && slot != prev_slot ? 1u : 0u) != 0u;
+            shape = deep;
+            rank_buf = slot + shape.ea_words() + shape.eoff_words()
+                     + shape.cap_occs + shape.cap_verts;
+            flat_to_slot = rank_buf + shape.cap_edges;
+            orbit_buf = flat_to_slot + shape.cap_edges;
+            scratch = orbit_buf + shape.cap_edges;
+            form_buf = scratch + shape.scratch_words();
+            if (moved) {
+                if (!src.flatten(slot, shape, ea, eoff, ev, fn_edges, n_verts, fn_occ, verts_local,
+                                 (ranks || orbits) ? flat_to_slot : nullptr, par))
+                    return ExactHashStatus::kMalformedState;
+            }
+            r = run_at(shape.depth);
+        }
     }
     if (r.status == hgcommon::IR_NEED_DEPTH) return ExactHashStatus::kDepthExceeded;
     // Orbits fused over a truncated generator table are too fine, and the quotient
@@ -341,7 +378,8 @@ __device__ ExactHashStatus state_exact_hash_device(const DeviceState& ds, StateI
                                                    uint32_t*& slot, uint64_t& slot_words,
                                                    uint64_t& out_hash, bool want_ranks,
                                                    bool want_orbits, uint32_t** out_form,
-                                                   uint32_t* out_form_words, Par par) {
+                                                   uint32_t* out_form_words, Par par,
+                                                   uint32_t max_depth_cap) {
     if (sid >= ds.max_states) {
         if (out_form) { *out_form = nullptr; *out_form_words = 0; }
         out_hash = 0;
@@ -353,7 +391,7 @@ __device__ ExactHashStatus state_exact_hash_device(const DeviceState& ds, StateI
     const ExactHashStatus st =
         exact_hash_from(StateSource{ds, sid}, ds.ir_depth, ds.ir_generators, arena, slot,
                         slot_words, out_hash, ranks, orbits, out_form, out_form_words, spans, par,
-                        ds.undirected != 0u);
+                        ds.undirected != 0u, max_depth_cap);
     if (st != ExactHashStatus::kOk || spans.n_edges == 0) return st;
 
     // The scatters fan: each CSR slot is written by exactly one lane (flat_to_slot is
@@ -442,10 +480,10 @@ __device__ bool state_cost_of_form_device(const DeviceState& ds, const uint32_t*
 // IrTile, the whole warp or a rewrite batch's tiles (persistent.cu).
 template __device__ ExactHashStatus state_exact_hash_device<hgcommon::IrSerial>(
     const DeviceState&, StateId, DeviceArena::View, uint32_t*&, uint64_t&, uint64_t&, bool, bool,
-    uint32_t**, uint32_t*, hgcommon::IrSerial);
+    uint32_t**, uint32_t*, hgcommon::IrSerial, uint32_t);
 template __device__ ExactHashStatus state_exact_hash_device<IrTile>(
     const DeviceState&, StateId, DeviceArena::View, uint32_t*&, uint64_t&, uint64_t&, bool, bool,
-    uint32_t**, uint32_t*, IrTile);
+    uint32_t**, uint32_t*, IrTile, uint32_t);
 template __device__ ExactHashStatus successor_exact_hash_device<DeviceRhsEdge, IrTile>(
     const DeviceState&, StateId, const EdgeId*, uint32_t, const DeviceRhsEdge*, uint32_t, uint32_t,
     const VertexId*, DeviceArena::View, uint32_t*&, uint64_t&, uint64_t&, uint32_t**, uint32_t*,

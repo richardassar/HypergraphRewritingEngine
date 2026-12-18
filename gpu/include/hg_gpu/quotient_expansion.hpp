@@ -426,9 +426,21 @@ __device__ __forceinline__ uint32_t qe_rank_of(const DeviceState& ds, StateId si
 // the class is isomorphic to it. TRUE when the map is full and the frame could not be recorded:
 // a full map refuses every later insert, so the caller reports kCanonicalMapFull rather than
 // replaying against classes with no frame.
+struct QeFrameReg {
+    StateId frame;
+    bool overflowed;
+};
+
+__device__ __forceinline__ QeFrameReg qe_register_frame_get(QeView qe, uint64_t class_hash,
+                                                            StateId sid) {
+    const auto r = qe.frame.insert_if_absent(
+        class_hash, hgcommon::id_key(0u, static_cast<uint32_t>(sid)));
+    if (r.overflowed || r.value == 0) return QeFrameReg{INVALID_ID, r.overflowed};
+    return QeFrameReg{static_cast<StateId>(hgcommon::id_pair_from_key(r.value).b), false};
+}
+
 __device__ __forceinline__ bool qe_register_frame(QeView qe, uint64_t class_hash, StateId sid) {
-    return qe.frame.insert_if_absent(
-        class_hash, hgcommon::id_key(0u, static_cast<uint32_t>(sid))).overflowed;
+    return qe_register_frame_get(qe, class_hash, sid).overflowed;
 }
 
 // Alignment outcomes counted into a caller's local and published when it returns.
@@ -463,29 +475,54 @@ struct QeAlignTally {
 //
 // UINT32_MAX when no image exists, which every caller turns into dropping the capture rather
 // than recording a slot that means nothing.
-__device__ inline uint32_t qe_frame_slot_of(const DeviceState& ds, QeView qe, uint64_t class_hash,
-                                            StateId sid, EdgeId edge, QeAlignTally& tally) {
-    const auto held = qe.frame.lookup(class_hash);
-    if (!held.found || held.value == 0) { ++tally.failed; return UINT32_MAX; }
-    const StateId frame = static_cast<StateId>(hgcommon::id_pair_from_key(held.value).b);
-    if (frame == sid) return qe_slot_of(ds, sid, edge);
-
+// Resolve the frame slot of `edge` in `sid` given its class's already-resolved `frame` state and
+// an optional CSR slot `known_k` within `sid`'s slice (UINT32_MAX when not yet located).
+__device__ inline uint32_t qe_frame_slot_known(const DeviceState& ds, StateId frame, StateId sid,
+                                               EdgeId edge, uint32_t known_k, QeAlignTally& tally) {
+    if (frame == INVALID_ID) { ++tally.failed; return UINT32_MAX; }
+    const StateEdgeSlice sl = ds.state_edge_slices[sid];
+    uint32_t k = known_k;
+    if (k == UINT32_MAX) {
+        const uint32_t abs_i = state_edge_index(ds, sid, edge);
+        if (abs_i == UINT32_MAX) {
+            if (frame != sid) ++tally.failed;
+            return UINT32_MAX;
+        }
+        k = abs_i - sl.offset;
+    }
+    if (frame == sid) {
+        if (!ds.state_edge_orbit || ds.state_edge_orbit[sl.offset + k] == UINT32_MAX)
+            return UINT32_MAX;
+        return hgcommon::slot_rank(ds.state_edge_orbit + sl.offset, sl.count, k);
+    }
     if (!ds.state_edge_rank || !ds.state_edge_orbit || frame >= ds.max_states) {
         ++tally.failed;
         return UINT32_MAX;
     }
-    const uint32_t r = qe_rank_of(ds, sid, edge);
+    const uint32_t r = ds.state_edge_rank[sl.offset + k];
     if (r != UINT32_MAX) {
         const StateEdgeSlice fsl = ds.state_edge_slices[frame];
-        for (uint32_t k = 0; k < fsl.count; ++k) {
-            if (ds.state_edge_rank[fsl.offset + k] != r) continue;
-            const uint32_t fs = hgcommon::slot_rank(ds.state_edge_orbit + fsl.offset, fsl.count, k);
-            if (fs != qe_slot_of(ds, sid, edge)) ++tally.moved;
+        for (uint32_t fk = 0; fk < fsl.count; ++fk) {
+            if (ds.state_edge_rank[fsl.offset + fk] != r) continue;
+            const uint32_t fs = hgcommon::slot_rank(ds.state_edge_orbit + fsl.offset, fsl.count, fk);
+            const uint32_t self_s =
+                ds.state_edge_orbit[sl.offset + k] == UINT32_MAX
+                    ? UINT32_MAX
+                    : hgcommon::slot_rank(ds.state_edge_orbit + sl.offset, sl.count, k);
+            if (fs != self_s) ++tally.moved;
             return fs;
         }
     }
     ++tally.failed;
     return UINT32_MAX;
+}
+
+__device__ inline uint32_t qe_frame_slot_of(const DeviceState& ds, QeView qe, uint64_t class_hash,
+                                            StateId sid, EdgeId edge, QeAlignTally& tally) {
+    const auto held = qe.frame.lookup(class_hash);
+    if (!held.found || held.value == 0) { ++tally.failed; return UINT32_MAX; }
+    const StateId frame = static_cast<StateId>(hgcommon::id_pair_from_key(held.value).b);
+    return qe_frame_slot_known(ds, frame, sid, edge, UINT32_MAX, tally);
 }
 
 
@@ -789,6 +826,7 @@ __device__ inline void qe_capture_expansion(const DeviceState& ds, QeView qe,
     // One raw state's matches define the class's expansion; every later parent of the same class
     // drops out here, so the record is a property of the CLASS and not of the schedule.
     uint32_t go = 0;
+    StateId from_frame = INVALID_ID, to_frame = INVALID_ID;
     if (lane == 0) {
         const uint32_t claim = static_cast<uint32_t>(parent) + 1u;
         const auto won = qe.rep.insert_if_absent(xkey, claim);
@@ -798,12 +836,16 @@ __device__ inline void qe_capture_expansion(const DeviceState& ds, QeView qe,
             // Both endpoints are given a frame before any slot is taken, so every slot below
             // resolves. A short-circuiting || would skip the second whenever the first
             // overflowed, and the second is what the child side's slots resolve against.
-            const bool frame_from = qe_register_frame(qe, from, parent);
-            const bool frame_to   = qe_register_frame(qe, to, child);
-            if (frame_from || frame_to) ds.errors.record(ErrorKind::kCanonicalMapFull);
+            const QeFrameReg ff = qe_register_frame_get(qe, from, parent);
+            const QeFrameReg ft = qe_register_frame_get(qe, to, child);
+            from_frame = ff.frame;
+            to_frame = ft.frame;
+            if (ff.overflowed || ft.overflowed) ds.errors.record(ErrorKind::kCanonicalMapFull);
         }
     }
     if (!__shfl_sync(0xffffffffu, go, 0)) return;
+    from_frame = __shfl_sync(0xffffffffu, from_frame, 0);
+    to_frame = __shfl_sync(0xffffffffu, to_frame, 0);
 
     const DeviceEvent& ev = ds.event_pool.at(event);
     const uint32_t nc = ev.num_consumed, np = ev.num_produced;
@@ -815,10 +857,12 @@ __device__ inline void qe_capture_expansion(const DeviceState& ds, QeView qe,
     uint32_t my_slot = 0;
     bool bad = false;
     if (lane < nc) {
-        my_slot = qe_frame_slot_of(ds, qe, from, parent, event_consumed_edge(ds, ev, lane), align);
+        my_slot = qe_frame_slot_known(ds, from_frame, parent, event_consumed_edge(ds, ev, lane),
+                                      UINT32_MAX, align);
         bad = my_slot == UINT32_MAX;
     } else if (lane < nc + np) {
-        my_slot = qe_frame_slot_of(ds, qe, to, child, ev.first_produced + (lane - nc), align);
+        my_slot = qe_frame_slot_known(ds, to_frame, child, ev.first_produced + (lane - nc),
+                                      UINT32_MAX, align);
         bad = my_slot == UINT32_MAX;
     }
     // No frame slot: drop rather than corrupt.
@@ -853,8 +897,9 @@ __device__ inline void qe_capture_expansion(const DeviceState& ds, QeView qe,
             const EdgeId oe = ds.state_edge_ids[csl.offset + k];
             const bool produced_here = oe - ev.first_produced < np;
             if (!produced_here) {
-                const uint32_t ps = qe_frame_slot_of(ds, qe, from, parent, oe, align);
-                const uint32_t cs = qe_frame_slot_of(ds, qe, to, child, oe, align);
+                const uint32_t ps =
+                    qe_frame_slot_known(ds, from_frame, parent, oe, UINT32_MAX, align);
+                const uint32_t cs = qe_frame_slot_known(ds, to_frame, child, oe, k, align);
                 if (ps != UINT32_MAX && cs != UINT32_MAX) {
                     key = hgcommon::id_key(ps, cs);
                     keep = true;

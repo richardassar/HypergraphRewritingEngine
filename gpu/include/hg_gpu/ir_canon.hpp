@@ -75,7 +75,8 @@ __device__ ExactHashStatus state_exact_hash_device(const DeviceState& ds, StateI
                                                    bool want_orbits = false,
                                                    uint32_t** out_form = nullptr,
                                                    uint32_t* out_form_words = nullptr,
-                                                   Par par = Par{});
+                                                   Par par = Par{},
+                                                   uint32_t max_depth_cap = 0u);
 
 // The exact hash of the state a rewrite of `parent` makes, before the rewrite runs: the parent's
 // edges less `consumed`, then the right-hand side's under `binding` (hgcommon::SuccessorCursor).

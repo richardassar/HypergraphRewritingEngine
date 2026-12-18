@@ -179,6 +179,13 @@ hg_gpu::EvolveInput build_input(const GpuJob& job) {
             job.include_step_statistics || job.include_canonical_hashes ||
             job.show_genesis_events || job.include_branchial_state_edges ||
             job.include_branchial_state_edges_all_siblings || job.session_op == "Open";
+        in.readback_events =
+            job.include_events || job.include_events_minimal || job.include_states ||
+            !job.graph_properties.empty() || job.include_step_statistics ||
+            job.show_genesis_events || job.include_branchial_state_edges ||
+            job.include_branchial_state_edges_all_siblings ||
+            job.event_canon_mode != GpuJob::EventCanonCode::kNone ||
+            job.session_op == "Open";
     }
     in.transitive_reduction = job.transitive_reduction;
     in.explore_from_canonical_states_only = job.explore_from_canonical_states_only;

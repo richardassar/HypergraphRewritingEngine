@@ -786,13 +786,15 @@ EvolveResult Engine::Impl::run(const EvolveInput& in, SessionView* session,
     else if (total_states)
         batch.add(slices, static_cast<const StateEdgeSlice*>(engine.device().state_edge_slices),
                   total_states);
-    engine.add_events(batch, snap.events, out.events, out.event_consumed);
+    out.raw_event_count = snap.events;
+    const bool read_events = in.readback_events || !out.warnings.empty();
+    if (read_events) engine.add_events(batch, snap.events, out.events, out.event_consumed);
     engine.add_causal_edges(batch, snap.causal, out.causal_edges);
     engine.add_branchial_edges(batch, snap.branchial, out.branchial_edges);
     batch.finish();
     // A rewrite that claimed its event and then failed a later claim leaves the event with id
     // INVALID_ID (apply_one_match). Only a run that recorded an overflow has one.
-    if (!out.warnings.empty())
+    if (read_events && !out.warnings.empty())
         out.events.erase(std::remove_if(out.events.begin(), out.events.end(),
                                         [](const Event& e) { return e.id == INVALID_ID; }),
                          out.events.end());
@@ -1673,6 +1675,7 @@ size_t EvolveResult::observable_num_branchial() const {
 
 size_t EvolveResult::observable_num_events() const {
         if (reconstruction_ran) return reconstructed_events;
+        if (events.empty() && raw_event_count != 0) return raw_event_count;
         size_t n = 0;
         for (const auto& e : events) if (e.canonical_id == INVALID_ID) ++n;
         return n;
