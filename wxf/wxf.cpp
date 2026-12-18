@@ -554,72 +554,102 @@ void Writer::write_header() {
 }
 
 void Writer::write_int8(int8_t value) {
-    write_byte(static_cast<uint8_t>(Token::Integer8));
-    write_byte(static_cast<uint8_t>(value));
+    const size_t at = data_.size();
+    data_.resize(at + 2);
+    data_[at] = static_cast<uint8_t>(Token::Integer8);
+    data_[at + 1] = static_cast<uint8_t>(value);
 }
 
 void Writer::write_int16(int16_t value) {
-    write_byte(static_cast<uint8_t>(Token::Integer16));
-
-    // Little-endian encoding
-    for (int i = 0; i < 2; i++) {
-        write_byte(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
-    }
+    const size_t at = data_.size();
+    data_.resize(at + 3);
+    uint8_t* p = data_.data() + at;
+    p[0] = static_cast<uint8_t>(Token::Integer16);
+    const uint16_t u = static_cast<uint16_t>(value);
+    p[1] = static_cast<uint8_t>(u & 0xFFu);
+    p[2] = static_cast<uint8_t>((u >> 8) & 0xFFu);
 }
 
 void Writer::write_int32(int32_t value) {
-    write_byte(static_cast<uint8_t>(Token::Integer32));
-
-    // Little-endian encoding
-    for (int i = 0; i < 4; i++) {
-        write_byte(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
-    }
+    const size_t at = data_.size();
+    data_.resize(at + 5);
+    uint8_t* p = data_.data() + at;
+    p[0] = static_cast<uint8_t>(Token::Integer32);
+    const uint32_t u = static_cast<uint32_t>(value);
+    p[1] = static_cast<uint8_t>(u & 0xFFu);
+    p[2] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+    p[3] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+    p[4] = static_cast<uint8_t>((u >> 24) & 0xFFu);
 }
 
 void Writer::write_int64(int64_t value) {
-    write_byte(static_cast<uint8_t>(Token::Integer64));
-
-    // Little-endian encoding
-    for (int i = 0; i < 8; i++) {
-        write_byte(static_cast<uint8_t>((value >> (i * 8)) & 0xFF));
-    }
+    const size_t at = data_.size();
+    data_.resize(at + 9);
+    uint8_t* p = data_.data() + at;
+    p[0] = static_cast<uint8_t>(Token::Integer64);
+    const uint64_t u = static_cast<uint64_t>(value);
+    p[1] = static_cast<uint8_t>(u & 0xFFu);
+    p[2] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+    p[3] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+    p[4] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+    p[5] = static_cast<uint8_t>((u >> 32) & 0xFFu);
+    p[6] = static_cast<uint8_t>((u >> 40) & 0xFFu);
+    p[7] = static_cast<uint8_t>((u >> 48) & 0xFFu);
+    p[8] = static_cast<uint8_t>((u >> 56) & 0xFFu);
 }
 
 void Writer::write_real64(double value) {
-    write_byte(static_cast<uint8_t>(Token::Real64));
-
     // Normalize -0.0 to 0.0 to match Wolfram behavior
     if (value == 0.0 && std::signbit(value)) {
         value = 0.0;
     }
 
-    // Ensure little-endian encoding
     uint64_t bits;
     std::memcpy(&bits, &value, 8);
-
-    // Simple endianness check for C++17 compatibility
     uint16_t endian_test = 1;
-    bool is_little_endian = (*reinterpret_cast<uint8_t*>(&endian_test) == 1);
-
-    if (!is_little_endian) {
+    if (*reinterpret_cast<uint8_t*>(&endian_test) != 1) {
         bits = wxf_bswap64(bits);
     }
 
-    for (int i = 0; i < 8; i++) {
-        write_byte(static_cast<uint8_t>((bits >> (i * 8)) & 0xFF));
-    }
+    const size_t at = data_.size();
+    data_.resize(at + 9);
+    uint8_t* p = data_.data() + at;
+    p[0] = static_cast<uint8_t>(Token::Real64);
+    std::memcpy(p + 1, &bits, 8);
 }
 
 void Writer::write_string(std::string_view value) {
+    if (value.size() < 0x80) {
+        const size_t at = data_.size();
+        data_.resize(at + 2 + value.size());
+        uint8_t* p = data_.data() + at;
+        p[0] = static_cast<uint8_t>(Token::String);
+        p[1] = static_cast<uint8_t>(value.size());
+        if (!value.empty()) std::memcpy(p + 2, value.data(), value.size());
+        return;
+    }
     write_byte(static_cast<uint8_t>(Token::String));
     write_varint(value.size());
-    data_.insert(data_.end(), value.begin(), value.end());
+    const size_t at = data_.size();
+    data_.resize(at + value.size());
+    std::memcpy(data_.data() + at, value.data(), value.size());
 }
 
 void Writer::write_symbol(std::string_view value) {
+    if (value.size() < 0x80) {
+        const size_t at = data_.size();
+        data_.resize(at + 2 + value.size());
+        uint8_t* p = data_.data() + at;
+        p[0] = static_cast<uint8_t>(Token::Symbol);
+        p[1] = static_cast<uint8_t>(value.size());
+        if (!value.empty()) std::memcpy(p + 2, value.data(), value.size());
+        return;
+    }
     write_byte(static_cast<uint8_t>(Token::Symbol));
     write_varint(value.size());
-    data_.insert(data_.end(), value.begin(), value.end());
+    const size_t at = data_.size();
+    data_.resize(at + value.size());
+    std::memcpy(data_.data() + at, value.data(), value.size());
 }
 
 void Writer::write_key(std::string_view key) {
@@ -738,6 +768,17 @@ void Writer::write_sparse_reals(size_t rows, size_t cols, const double* dense) {
 }
 
 void Writer::write_function(std::string_view head, size_t arg_count) {
+    if (arg_count < 0x80 && head.size() < 0x80) {
+        const size_t at = data_.size();
+        data_.resize(at + 4 + head.size());
+        uint8_t* p = data_.data() + at;
+        p[0] = static_cast<uint8_t>(Token::Function);
+        p[1] = static_cast<uint8_t>(arg_count);
+        p[2] = static_cast<uint8_t>(Token::Symbol);
+        p[3] = static_cast<uint8_t>(head.size());
+        if (!head.empty()) std::memcpy(p + 4, head.data(), head.size());
+        return;
+    }
     write_byte(static_cast<uint8_t>(Token::Function));
     write_varint(arg_count);
     write_symbol(head);
@@ -808,6 +849,12 @@ void Writer::append(const std::vector<uint8_t>& bytes) {
 
 void Writer::append(const uint8_t* bytes, size_t n) {
     data_.insert(data_.end(), bytes, bytes + n);
+}
+
+uint8_t* Writer::reserve_append(size_t n) {
+    const size_t at = data_.size();
+    data_.resize(at + n);
+    return data_.data() + at;
 }
 
 void Writer::truncate(size_t n) {

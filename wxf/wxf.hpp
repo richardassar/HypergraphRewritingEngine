@@ -509,6 +509,10 @@ public:
     void append(const std::vector<uint8_t>& bytes);
     void append(const uint8_t* bytes, size_t n);
 
+    // Grows the backing buffer by `n` bytes and returns a pointer to the appended span so a
+    // caller can populate disjoint sub-ranges directly without intermediate copies.
+    uint8_t* reserve_append(size_t n);
+
     // Drops every byte from position n on.
     void truncate(size_t n);
     // Overwrites the byte at position `at`, which is below size().

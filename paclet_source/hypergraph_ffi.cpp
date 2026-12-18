@@ -1894,13 +1894,16 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
         };
         struct ReconEvents {
             bool active = false;
-            // identity -> vertex id; read by "Events" and the graphs, so built only for those.
-            std::unordered_map<uint64_t, int64_t> dense_of_sig;
+            // Raw application id -> dense reported event id (-1 when unregistered).
+            std::vector<int64_t> dense_of_raw;
             uint32_t id_bound = 0;   // every application id is below it; ids can have gaps
             // Under ShowGenesisEvents the engine's genesis events, ascending: the i-th is reported
             // under hgmarshal::genesis_event_id(i), and inside the graph source at id_bound + its
             // event id.
             std::vector<uint32_t> genesis;
+            int64_t dense_of(uint32_t eid) const {
+                return eid < dense_of_raw.size() ? dense_of_raw[eid] : -1;
+            }
             int64_t genesis_reported(uint32_t g) const {
                 return hgmarshal::genesis_event_id(static_cast<size_t>(
                     std::lower_bound(genesis.begin(), genesis.end(), g) - genesis.begin()));
@@ -1916,11 +1919,28 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
                     if (hg.get_event(eid).id != hypergraph::INVALID_ID && hg.is_genesis_event(eid))
                         recon.genesis.push_back(eid);
             }
-            if (req.include_events || req.include_events_minimal || !req.graph_properties.empty())
-                hg.for_each_reconstructed_event(
-                    [&](uint32_t dense, uint32_t raw, const hypergraph::QcEventContent&) {
-                        recon.dense_of_sig[recon_event_key(raw)] = static_cast<int64_t>(dense);
-                    });
+            if (req.include_events || req.include_events_minimal || req.include_causal_edges ||
+                req.include_branchial_edges || !req.graph_properties.empty()) {
+                recon.dense_of_raw.assign(recon.id_bound, -1);
+                if (hg.event_signature_keys() == hypergraph::EVENT_SIG_NONE) {
+                    hg.for_each_reconstructed_event(
+                        [&](uint32_t dense, uint32_t raw, const hypergraph::QcEventContent&) {
+                            if (raw < recon.id_bound)
+                                recon.dense_of_raw[raw] = static_cast<int64_t>(dense);
+                        });
+                } else {
+                    std::unordered_map<uint64_t, int64_t> dense_of_sig;
+                    dense_of_sig.reserve(recon.id_bound);
+                    hg.for_each_reconstructed_event(
+                        [&](uint32_t dense, uint32_t raw, const hypergraph::QcEventContent&) {
+                            dense_of_sig[recon_event_key(raw)] = static_cast<int64_t>(dense);
+                        });
+                    for (uint32_t e = 0; e < recon.id_bound; ++e) {
+                        const auto it = dense_of_sig.find(recon_event_key(e));
+                        if (it != dense_of_sig.end()) recon.dense_of_raw[e] = it->second;
+                    }
+                }
+            }
         }
         // Under ShowGenesisEvents the reconstruction's causal pairs from the genesis events
         // (Hypergraph::reconstructed_genesis_pairs), one per (genesis event, application), as
@@ -1971,14 +1991,14 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
                     }
                     const uint32_t e = apps[item];
                     const hypergraph::QcEventContent& c = *hg.reconstructed_event_content(e);
-                    const auto dense = recon.dense_of_sig.find(recon_event_key(e));
+                    const int64_t dense = recon.dense_of(e);
                     const int64_t in = get_effective_state_id(hg.class_frame_state(c.from_class));
                     const int64_t to = get_effective_state_id(hg.class_frame_state(c.to_class));
                     sink.key(static_cast<int64_t>(e));
                     hgmarshal::write_event_record(sink,
                         hgmarshal::EventRecordIds{
                             static_cast<int64_t>(e),
-                            dense == recon.dense_of_sig.end() ? static_cast<int64_t>(e) : dense->second,
+                            dense < 0 ? static_cast<int64_t>(e) : dense,
                             static_cast<int64_t>(c.rule), in, to, in, to},
                         minimal, none, none);
                 });
@@ -2034,22 +2054,8 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
             // property serves, so the list joins with it, and RawFrom/RawTo carry the
             // application id itself.
             if (hg.quotient_reconstruction()) {
-                // The reported identity: the run signature when an event signature is in
-                // force, the application id itself under EVENT_SIG_NONE (the fallback triple
-                // would collapse distinct applications; see the graph adapter's twin).
-                auto list_event_key = [&](uint32_t e) -> uint64_t {
-                    if (hg.event_signature_keys() == hypergraph::EVENT_SIG_NONE)
-                        return 0x8000000000000000ULL | static_cast<uint64_t>(e);
-                    return hg.event_pair_signature(e);
-                };
-                std::unordered_map<uint64_t, int64_t> dense_of_sig;
-                hg.for_each_reconstructed_event(
-                    [&](uint32_t dense, uint32_t raw, const hypergraph::QcEventContent&) {
-                        dense_of_sig[list_event_key(raw)] = static_cast<int64_t>(dense);
-                    });
                 auto dense_id = [&](uint64_t e) -> int64_t {
-                    auto it = dense_of_sig.find(list_event_key(static_cast<uint32_t>(e)));
-                    return it == dense_of_sig.end() ? -1 : it->second;
+                    return recon.dense_of(static_cast<uint32_t>(e));
                 };
                 hg.for_each_reconstructed_causal_as(
                     hg.causal_graph().transitive_reduction_enabled(),
@@ -2102,22 +2108,8 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
             std::vector<std::array<int64_t, 2>> branchial_edges;
             // Same routing as the causal list above, for the same reason.
             if (hg.quotient_reconstruction()) {
-                // The reported identity: the run signature when an event signature is in
-                // force, the application id itself under EVENT_SIG_NONE (the fallback triple
-                // would collapse distinct applications; see the graph adapter's twin).
-                auto list_event_key = [&](uint32_t e) -> uint64_t {
-                    if (hg.event_signature_keys() == hypergraph::EVENT_SIG_NONE)
-                        return 0x8000000000000000ULL | static_cast<uint64_t>(e);
-                    return hg.event_pair_signature(e);
-                };
-                std::unordered_map<uint64_t, int64_t> dense_of_sig;
-                hg.for_each_reconstructed_event(
-                    [&](uint32_t dense, uint32_t raw, const hypergraph::QcEventContent&) {
-                        dense_of_sig[list_event_key(raw)] = static_cast<int64_t>(dense);
-                    });
                 auto dense_id = [&](uint64_t e) -> int64_t {
-                    auto it = dense_of_sig.find(list_event_key(static_cast<uint32_t>(e)));
-                    return it == dense_of_sig.end() ? -1 : it->second;
+                    return recon.dense_of(static_cast<uint32_t>(e));
                 };
                 hg.for_each_reconstructed_branchial_as(
                     [](uint32_t e) { return e; },
@@ -2310,13 +2302,12 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
                                hg.is_genesis_event(g);
                     }
                     // An application whose identity was not registered stands for no vertex.
-                    return recon.dense_of_sig.count(key(eid)) != 0;
+                    return recon.dense_of(eid) >= 0;
                 }
                 int64_t effective_event_id(uint32_t eid) const {
                     if (!recon.active) return eff_event(eid);
                     if (genesis_id(eid)) return recon.genesis_reported(eid - recon.id_bound);
-                    auto it = recon.dense_of_sig.find(key(eid));
-                    return it == recon.dense_of_sig.end() ? -1 : it->second;
+                    return recon.dense_of(eid);
                 }
                 // The endpoints of a reconstructed event are CLASSES, and a class is pointed at
                 // by its frame -- the state whose labelling it is described in. Nothing is

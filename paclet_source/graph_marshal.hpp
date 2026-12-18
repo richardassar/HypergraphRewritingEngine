@@ -555,6 +555,24 @@ void parallel_sort(std::vector<T>& v, const ParallelFor& par) {
     if (from != &v) v.swap(*from);
 }
 
+// Appends all `chunk` buffers into `out` in order with one capacity growth, copying in parallel
+// and releasing `chunk` storage immediately afterward.
+inline void append_chunks_parallel(wxf::Writer& out, std::vector<wxf::Writer>& chunk,
+                                   const ParallelFor& par) {
+    if (chunk.empty()) return;
+    std::vector<size_t> offsets(chunk.size() + 1, 0);
+    for (size_t c = 0; c < chunk.size(); ++c) offsets[c + 1] = offsets[c] + chunk[c].size();
+    const size_t total = offsets.back();
+    if (total > 0) {
+        uint8_t* dst = out.reserve_append(total);
+        par(chunk.size(), [&](size_t c) {
+            const auto& bytes = chunk[c].data();
+            if (!bytes.empty()) std::memcpy(dst + offsets[c], bytes.data(), bytes.size());
+        });
+    }
+    std::vector<wxf::Writer>{}.swap(chunk);
+}
+
 // Appends item(w, i) for every i < n to `out` in order of i, the items written by `par` in
 // chunks of 256, each chunk into its own buffer.
 inline void write_items(wxf::Writer& out, size_t n, const ParallelFor& par,
@@ -565,7 +583,7 @@ inline void write_items(wxf::Writer& out, size_t n, const ParallelFor& par,
         const size_t end = std::min(n, (c + 1) * kItems);
         for (size_t i = c * kItems; i < end; ++i) item(chunk[c], i);
     });
-    for (const wxf::Writer& w : chunk) out.append(w.data());
+    append_chunks_parallel(out, chunk, par);
 }
 
 // A list of records, row i as <|keys[0] -> rows[i][0], ...|>, written by `par` (write_items).
@@ -741,8 +759,12 @@ struct End {
 
 inline void write_end(wxf::Writer& w, const End& e) {
     if (e.tag) {
-        w.write_function("List", 2);
-        w.write_string(std::string_view(&e.tag, 1));
+        const uint8_t prefix[11] = {
+            static_cast<uint8_t>(wxf::Token::Function), 2,
+            static_cast<uint8_t>(wxf::Token::Symbol), 4, 'L', 'i', 's', 't',
+            static_cast<uint8_t>(wxf::Token::String), 1, static_cast<uint8_t>(e.tag)
+        };
+        w.append(prefix, sizeof(prefix));
     }
     w.write(e.id);
 }
@@ -799,50 +821,176 @@ struct SentKeyHash {
     }
 };
 
+// Open-addressed deduplication set for SentKey without per-element heap allocations.
+class SentKeySet {
+public:
+    explicit SentKeySet(size_t expected = 0) {
+        if (expected > 0) rehash(expected);
+    }
+    bool insert(const SentKey& k) {
+        if ((count_ + 1) * 2 > occ_.size()) rehash(std::max<size_t>(64, occ_.size() * 2));
+        const size_t mask = occ_.size() - 1;
+        size_t i = SentKeyHash{}(k) & mask;
+        while (occ_[i]) {
+            if (keys_[i] == k) return false;
+            i = (i + 1) & mask;
+        }
+        occ_[i] = 1;
+        keys_[i] = k;
+        ++count_;
+        return true;
+    }
+
+private:
+    void rehash(size_t target) {
+        size_t cap = 64;
+        while (cap < target * 2) cap <<= 1;
+        std::vector<uint8_t> new_occ(cap, 0);
+        std::vector<SentKey> new_keys(cap);
+        const size_t mask = cap - 1;
+        for (size_t j = 0; j < occ_.size(); ++j) {
+            if (!occ_[j]) continue;
+            size_t i = SentKeyHash{}(keys_[j]) & mask;
+            while (new_occ[i]) i = (i + 1) & mask;
+            new_occ[i] = 1;
+            new_keys[i] = keys_[j];
+        }
+        occ_.swap(new_occ);
+        keys_.swap(new_keys);
+    }
+    std::vector<uint8_t> occ_;
+    std::vector<SentKey> keys_;
+    size_t count_ = 0;
+};
+
+// Open-addressed counter for (int64_t, int64_t) edge multiplicity without red-black tree nodes.
+class PairCounter {
+public:
+    explicit PairCounter(size_t expected = 0) {
+        if (expected > 0) rehash(expected);
+    }
+    uint32_t next(int64_t a, int64_t b) {
+        if ((count_ + 1) * 2 > occ_.size()) rehash(std::max<size_t>(64, occ_.size() * 2));
+        const size_t mask = occ_.size() - 1;
+        size_t i = hash_pair(a, b) & mask;
+        while (occ_[i]) {
+            if (a_[i] == a && b_[i] == b) return val_[i]++;
+            i = (i + 1) & mask;
+        }
+        occ_[i] = 1;
+        a_[i] = a;
+        b_[i] = b;
+        val_[i] = 1;
+        ++count_;
+        return 0;
+    }
+
+private:
+    static size_t hash_pair(int64_t a, int64_t b) {
+        uint64_t h = static_cast<uint64_t>(a) * 0x9E3779B97F4A7C15ull;
+        h ^= static_cast<uint64_t>(b) + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2);
+        return static_cast<size_t>(h ^ (h >> 31));
+    }
+    void rehash(size_t target) {
+        size_t cap = 64;
+        while (cap < target * 2) cap <<= 1;
+        std::vector<uint8_t> new_occ(cap, 0);
+        std::vector<int64_t> new_a(cap), new_b(cap);
+        std::vector<uint32_t> new_v(cap);
+        const size_t mask = cap - 1;
+        for (size_t j = 0; j < occ_.size(); ++j) {
+            if (!occ_[j]) continue;
+            size_t i = hash_pair(a_[j], b_[j]) & mask;
+            while (new_occ[i]) i = (i + 1) & mask;
+            new_occ[i] = 1;
+            new_a[i] = a_[j];
+            new_b[i] = b_[j];
+            new_v[i] = val_[j];
+        }
+        occ_.swap(new_occ);
+        a_.swap(new_a);
+        b_.swap(new_b);
+        val_.swap(new_v);
+    }
+    std::vector<uint8_t> occ_;
+    std::vector<int64_t> a_, b_;
+    std::vector<uint32_t> val_;
+    size_t count_ = 0;
+};
+
 // Items per job when a graph's vertices and edges are written in parallel.
 inline constexpr size_t kChunk = 256;
 
 inline size_t chunks(size_t n) { return (n + kChunk - 1) / kChunk; }
 
-// The edge lists of the states a graph's payloads name, each written once as WXF bytes: a List
-// of {first, v1, v2, ...} as Source::state_edges gives them.
+// The edge lists of the states a graph's payloads name, each written once into a contiguous slab
+// of WXF bytes and indexed directly by state id.
 class EdgeMemo {
 public:
-    // Writes the lists of `sids` not written before. Slots are assigned on the calling thread;
-    // the lists are written by `par`.
+    struct Span {
+        size_t offset = 0;
+        uint32_t length = UINT32_MAX;
+    };
+
     template <class Source>
     void add(const Source& src, std::vector<uint32_t> sids, const ParallelFor& par) {
-        std::sort(sids.begin(), sids.end());
+        if (sids.empty()) return;
+        parallel_sort(sids, par);
         sids.erase(std::unique(sids.begin(), sids.end()), sids.end());
+        const uint32_t max_sid = sids.back();
+        if (spans_.size() <= max_sid) spans_.resize(size_t(max_sid) + 1u);
         std::vector<uint32_t> fresh;
-        for (uint32_t sid : sids)
-            if (slot_of_.emplace(sid, static_cast<uint32_t>(bytes_.size() + fresh.size())).second)
+        fresh.reserve(sids.size());
+        for (uint32_t sid : sids) {
+            if (spans_[sid].length == UINT32_MAX) {
+                spans_[sid].length = 0;
                 fresh.push_back(sid);
+            }
+        }
         if (fresh.empty()) return;
-        const size_t base = bytes_.size();
-        bytes_.resize(base + fresh.size());
-        par(chunks(fresh.size()), [&](size_t c) {
+        const size_t nc = chunks(fresh.size());
+        std::vector<wxf::Writer> cbuf(nc);
+        std::vector<uint32_t> flen(fresh.size(), 0);
+        par(nc, [&](size_t c) {
             std::vector<std::pair<int64_t, std::vector<uint32_t>>> edges;
-            const size_t end = std::min(fresh.size(), (c + 1) * kChunk);
-            for (size_t i = c * kChunk; i < end; ++i) {
+            const size_t begin = c * kChunk;
+            const size_t end = std::min(fresh.size(), begin + kChunk);
+            cbuf[c].reserve((end - begin) * 64);
+            for (size_t i = begin; i < end; ++i) {
                 edges.clear();
                 src.state_edges(fresh[i], edges);
-                wxf::Writer w;
-                w.write_function("List", edges.size());
+                const size_t before = cbuf[c].size();
+                cbuf[c].write_function("List", edges.size());
                 for (const auto& [first, verts] : edges) {
-                    w.write_function("List", verts.size() + 1);
-                    w.write(first);
-                    for (uint32_t v : verts) w.write(static_cast<int64_t>(v));
+                    cbuf[c].write_function("List", verts.size() + 1);
+                    cbuf[c].write(first);
+                    for (uint32_t v : verts) cbuf[c].write(static_cast<int64_t>(v));
                 }
-                bytes_[base + i] = w.release_data();
+                flen[i] = static_cast<uint32_t>(cbuf[c].size() - before);
             }
         });
+        const size_t base_off = blob_.size();
+        std::vector<size_t> coff(nc + 1, base_off);
+        for (size_t c = 0; c < nc; ++c) coff[c + 1] = coff[c] + cbuf[c].size();
+        blob_.resize(coff.back());
+        par(nc, [&](size_t c) {
+            const auto& bytes = cbuf[c].data();
+            if (!bytes.empty()) std::memcpy(blob_.data() + coff[c], bytes.data(), bytes.size());
+        });
+        size_t pos = base_off;
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            spans_[fresh[i]] = Span{pos, flen[i]};
+            pos += flen[i];
+        }
     }
-    const std::vector<uint8_t>& of(uint32_t sid) const { return bytes_[slot_of_.at(sid)]; }
+    void append_to(wxf::Writer& w, uint32_t sid) const {
+        const Span s = spans_[sid];
+        w.append(blob_.data() + s.offset, s.length);
+    }
 
 private:
-    std::unordered_map<uint32_t, uint32_t> slot_of_;
-    std::vector<std::vector<uint8_t>> bytes_;
+    std::vector<Span> spans_;
+    std::vector<uint8_t> blob_;
 };
 
 inline void write_association_header(wxf::Writer& w, size_t n) {
@@ -851,12 +999,12 @@ inline void write_association_header(wxf::Writer& w, size_t n) {
 }
 
 inline void write_state_payload(wxf::Writer& w, const GraphStateFields& f,
-                                const std::vector<uint8_t>& edges) {
+                                const EdgeMemo& memo, uint32_t raw_sid) {
     write_association_header(w, 5);
     w.write_key("Id");          w.write(f.id);
     w.write_key("CanonicalId"); w.write(f.canonical_id);
     w.write_key("Step");        w.write(f.step);
-    w.write_key("Edges");       w.append(edges);
+    w.write_key("Edges");       memo.append_to(w, raw_sid);
     w.write_key("IsInitial");   w.write(static_cast<int64_t>(f.step == 0));
 }
 
@@ -885,8 +1033,8 @@ inline void write_event_payload(wxf::Writer& w, const GraphEventFields& f, bool 
     w.write_key("OutputState");      w.write(f.output);
     w.write_key("ConsumedEdges");    write_int_list(w, f.consumed);
     w.write_key("ProducedEdges");    write_int_list(w, f.produced);
-    w.write_key("InputStateEdges");  w.append(memo.of(f.input_raw));
-    w.write_key("OutputStateEdges"); w.append(memo.of(f.output_raw));
+    w.write_key("InputStateEdges");  memo.append_to(w, f.input_raw);
+    w.write_key("OutputStateEdges"); memo.append_to(w, f.output_raw);
 }
 
 }  // namespace graph_detail
@@ -954,14 +1102,18 @@ wxf::WXFValue build_graph_data(const Source& src,
         auto send_vertex = [&](int64_t id, uint32_t revision) {
             return cur == nullptr || cur->take_vertex(graph_property, id, revision);
         };
+        // The source's id bounds, read once.
+        const uint32_t num_states = src.num_states();
+        const uint32_t num_events = src.num_raw_events();
+
         // One edge per (from, to, type, index): its two endpoints, its type, and -- for the
         // un-deduplicated causal case, where N edges share a pair -- its index among them. A
         // one-shot build and a session's cursor both record the exact tuple, so raw events that
         // share an event identity share one edge on either path.
-        std::unordered_set<SentKey, SentKeyHash> sent_edges;
+        SentKeySet sent_edges(cur == nullptr && (is_states || is_evolution) ? num_events : 0);
         auto send_edge = [&](int64_t from, int64_t to, uint32_t type_tag, uint32_t index) {
             if (cur != nullptr) return cur->take_edge(graph_property, from, to, type_tag, index);
-            return sent_edges.insert(SentKey{from, to, type_tag, index}).second;
+            return sent_edges.insert(SentKey{from, to, type_tag, index});
         };
         // An edge whose tuple is distinct from every other this property emits by construction
         // (the causal and branchial edges below: each (from, to) group indexes its own edges)
@@ -969,9 +1121,6 @@ wxf::WXFValue build_graph_data(const Source& src,
         auto send_unique_edge = [&](int64_t from, int64_t to, uint32_t type_tag, uint32_t index) {
             return cur == nullptr || cur->take_edge(graph_property, from, to, type_tag, index);
         };
-        // The source's id bounds, read once.
-        const uint32_t num_states = src.num_states();
-        const uint32_t num_events = src.num_raw_events();
 
         // The lowest raw id of each effective id, in effective-id order.
         auto lowest_by_effective = [&](std::vector<std::pair<int64_t, uint32_t>>& eff_raw) {
@@ -1054,28 +1203,36 @@ wxf::WXFValue build_graph_data(const Source& src,
             bool filter_by_step = false;
             const uint32_t target_step =
                 branchial_target_step(opts.branchial_step, opts.steps, filter_by_step);
-            std::map<int64_t, uint32_t> state_verts;
             const auto pairs = src.branchial_event_pairs();
+            std::vector<std::pair<int64_t, uint32_t>> state_verts;
+            state_verts.reserve(pairs.size() * 2);
             for (const auto& [e1, e2] : pairs) {
-                if (filter_by_step && src.state_step(src.event_output_state(e1)) != target_step) continue;
-                const int64_t s1 = src.effective_state_id(src.event_output_state(e1));
-                const int64_t s2 = src.effective_state_id(src.event_output_state(e2));
-                state_verts.emplace(s1, src.event_output_state(e1));
-                state_verts.emplace(s2, src.event_output_state(e2));
+                const uint32_t o1 = src.event_output_state(e1);
+                if (filter_by_step && src.state_step(o1) != target_step) continue;
+                const uint32_t o2 = src.event_output_state(e2);
+                state_verts.emplace_back(src.effective_state_id(o1), o1);
+                state_verts.emplace_back(src.effective_state_id(o2), o2);
             }
+            std::stable_sort(state_verts.begin(), state_verts.end(),
+                             [](const auto& x, const auto& y) { return x.first < y.first; });
+            state_verts.erase(std::unique(state_verts.begin(), state_verts.end(),
+                                          [](const auto& x, const auto& y) { return x.first == y.first; }),
+                              state_verts.end());
             for (const auto& [eff, raw] : state_verts)
                 if (send_vertex(eff, src.state_step(raw))) add_state_vertex(End{0, eff}, raw);
             // Every pair is an edge (multiplicity is meaning, see above): its index is the
             // number of earlier pairs between the same two states, which a session's cursor sees
             // unchanged as the pair list grows. The lower state id is the edge's first end: the
             // order of a pair's two events follows the engine and the thread schedule.
-            std::map<std::pair<int64_t, int64_t>, uint32_t> occurrence;
+            PairCounter occurrence(pairs.size());
+            edges.reserve(pairs.size());
             for (const auto& [e1, e2] : pairs) {
-                if (filter_by_step && src.state_step(src.event_output_state(e1)) != target_step) continue;
-                int64_t s1 = src.effective_state_id(src.event_output_state(e1));
+                const uint32_t o1 = src.event_output_state(e1);
+                if (filter_by_step && src.state_step(o1) != target_step) continue;
+                int64_t s1 = src.effective_state_id(o1);
                 int64_t s2 = src.effective_state_id(src.event_output_state(e2));
                 if (s2 < s1) std::swap(s1, s2);
-                if (!send_unique_edge(s1, s2, kEdgeBranchialState, occurrence[{s1, s2}]++))
+                if (!send_unique_edge(s1, s2, kEdgeBranchialState, occurrence.next(s1, s2)))
                     continue;
                 Edge e;
                 e.from = End{0, s1};
@@ -1088,16 +1245,23 @@ wxf::WXFValue build_graph_data(const Source& src,
             }
         }
         else if (is_evolution) {
-            std::map<int64_t, uint32_t> raw_states;
+            std::vector<std::pair<int64_t, uint32_t>> raw_states;
             std::vector<std::pair<int64_t, uint32_t>> event_verts;
+            raw_states.reserve(num_events * 2);
+            event_verts.reserve(num_events);
             for (uint32_t eid = 0; eid < num_events; ++eid) {
                 if (!src.is_valid_event(eid)) continue;
-                raw_states.emplace(src.effective_state_id(src.event_input_state(eid)),
-                                   src.event_input_state(eid));
-                raw_states.emplace(src.effective_state_id(src.event_output_state(eid)),
-                                   src.event_output_state(eid));
+                const uint32_t in_s = src.event_input_state(eid);
+                const uint32_t out_s = src.event_output_state(eid);
+                raw_states.emplace_back(src.effective_state_id(in_s), in_s);
+                raw_states.emplace_back(src.effective_state_id(out_s), out_s);
                 event_verts.emplace_back(src.effective_event_id(eid), eid);
             }
+            std::stable_sort(raw_states.begin(), raw_states.end(),
+                             [](const auto& x, const auto& y) { return x.first < y.first; });
+            raw_states.erase(std::unique(raw_states.begin(), raw_states.end(),
+                                         [](const auto& x, const auto& y) { return x.first == y.first; }),
+                             raw_states.end());
             lowest_by_effective(event_verts);
             // The two vertex kinds share one id space here (both are tagged), so a state and an
             // event with the same number must not collide in the record: states are offset.
@@ -1194,8 +1358,11 @@ wxf::WXFValue build_graph_data(const Source& src,
             if (t < vc) {
                 wxf::Writer& vl = vertex_list[t];
                 wxf::Writer& vd = vertex_data[t];
-                const size_t end = std::min(vertices.size(), (t + 1) * kChunk);
-                for (size_t i = t * kChunk; i < end; ++i) {
+                const size_t begin = t * kChunk;
+                const size_t end = std::min(vertices.size(), begin + kChunk);
+                vl.reserve((end - begin) * 16);
+                vd.reserve((end - begin) * (is_structure ? 48 : 96));
+                for (size_t i = begin; i < end; ++i) {
                     const Vertex& v = vertices[i];
                     write_end(vl, v.key);
                     vd.write_byte(static_cast<uint8_t>(wxf::Token::Rule));
@@ -1205,7 +1372,7 @@ wxf::WXFValue build_graph_data(const Source& src,
                             write_event_payload(vd, event_fields[v.payload],
                                                 event_present[v.payload] != 0, memo);
                         else
-                            write_state_payload(vd, state_fields[i], memo.of(v.raw));
+                            write_state_payload(vd, state_fields[i], memo, v.raw);
                     } else if (v.event) {
                         write_association_header(vd, 3);
                         vd.write_key("Id");          vd.write(src.effective_event_id(v.raw));
@@ -1223,8 +1390,10 @@ wxf::WXFValue build_graph_data(const Source& src,
             }
             t -= vc;
             wxf::Writer& w = edge_list[t];
-            const size_t end = std::min(edges.size(), (t + 1) * kChunk);
-            for (size_t i = t * kChunk; i < end; ++i) {
+            const size_t begin = t * kChunk;
+            const size_t end = std::min(edges.size(), begin + kChunk);
+            w.reserve((end - begin) * 112);
+            for (size_t i = begin; i < end; ++i) {
                 const Edge& e = edges[i];
                 w.write_byte(static_cast<uint8_t>(wxf::Token::Association));
                 const size_t count_at = w.size();
@@ -1275,19 +1444,24 @@ wxf::WXFValue build_graph_data(const Source& src,
         // do an empty delta and an empty system. The FIRST delta for a property is marked 0,
         // because a cursor that has not seen the property emits everything. As an integer, this
         // wire's boolean convention (`IsInitial` on a state is written the same way).
+        size_t prop_bytes = 64;
+        for (const wxf::Writer& w : vertex_list) prop_bytes += w.size();
+        for (const wxf::Writer& w : edge_list) prop_bytes += w.size();
+        for (const wxf::Writer& w : vertex_data) prop_bytes += w.size();
+        out.reserve(out.size() + prop_bytes);
         out.write_key(graph_property);
         write_association_header(out, 4);
         out.write_key("IsDelta");
         out.write(static_cast<int64_t>(cur != nullptr && delivered_before));
         out.write_key("Vertices");
         out.write_function("List", vertices.size());
-        for (const wxf::Writer& w : vertex_list) out.append(w.data());
+        append_chunks_parallel(out, vertex_list, par);
         out.write_key("Edges");
         out.write_function("List", edges.size());
-        for (const wxf::Writer& w : edge_list) out.append(w.data());
+        append_chunks_parallel(out, edge_list, par);
         out.write_key("VertexData");
         write_association_header(out, vertices.size());
-        for (const wxf::Writer& w : vertex_data) out.append(w.data());
+        append_chunks_parallel(out, vertex_data, par);
     }
 
     return wxf::WXFValue(wxf::Encoded{out.release_data()});

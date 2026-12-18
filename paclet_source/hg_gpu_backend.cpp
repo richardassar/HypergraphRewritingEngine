@@ -1355,26 +1355,29 @@ wxf::Pieces run_gpu_evolution_once(const GpuJob& request, const HostBridge& host
         // an event it never minted stands for no vertex at all. This is the host's rule
         // (hypergraph_ffi.cpp's recon.dense_of_sig), reached through the signature array the
         // device now hands back.
-        std::unordered_map<uint64_t, int64_t> dense_of_sig;
         const bool recon_identity = result.reconstruction_ran &&
                                     !result.reconstructed_event_signature.empty();
-        if (recon_identity) {
-            for (uint64_t sig : result.reconstructed_event_signature) {
+        std::vector<int64_t> dense_of_raw;
+        if (recon_identity && job.event_canon_mode != 0) {
+            const size_t n_sig = result.reconstructed_event_signature.size();
+            dense_of_raw.assign(n_sig, -1);
+            hgmarshal::U64Index sig_to_dense(n_sig);
+            uint32_t next_dense = 0;
+            for (size_t i = 0; i < n_sig; ++i) {
+                const uint64_t sig = result.reconstructed_event_signature[i];
                 if (sig == 0ull) continue;
-                dense_of_sig.emplace(sig, static_cast<int64_t>(dense_of_sig.size()));
+                bool fresh = false;
+                const uint32_t id = sig_to_dense.emplace(sig, next_dense, fresh);
+                if (fresh) ++next_dense;
+                dense_of_raw[i] = static_cast<int64_t>(id);
             }
         }
-        auto sig_of_event = [&](hg_gpu::EventId eid) -> uint64_t {
-            return eid < result.reconstructed_event_signature.size()
-                       ? result.reconstructed_event_signature[eid] : 0ull;
-        };
         auto eff_event = [&](hg_gpu::EventId eid) -> int64_t {
             if (recon_identity) {
                 // Under EVENT_SIG_NONE every application is its own event; the signature array
                 // would collapse distinct applications into one vertex.
                 if (job.event_canon_mode == 0) return static_cast<int64_t>(eid);
-                auto it = dense_of_sig.find(sig_of_event(eid));
-                return it == dense_of_sig.end() ? -1 : it->second;
+                return eid < dense_of_raw.size() ? dense_of_raw[eid] : -1;
             }
             if (job.state_canon_mode == 0 || job.event_canon_mode == 0) return static_cast<int64_t>(eid);
             const hg_gpu::Event* e = event_at(eid);
@@ -1466,7 +1469,7 @@ wxf::Pieces run_gpu_evolution_once(const GpuJob& request, const HostBridge& host
                 if (job.event_canon_mode == 0)
                     return eid < result.reconstructed_event_signature.size() &&
                            result.reconstructed_event_signature[eid] != 0ull;
-                return dense_of_sig.count(sig_of_event(eid)) != 0;
+                return eid < dense_of_raw.size() && dense_of_raw[eid] >= 0;
             }
             return event_at(eid) != nullptr;
         };
