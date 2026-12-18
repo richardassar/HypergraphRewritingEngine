@@ -583,6 +583,12 @@ static void parse_job(P& parser, hgffi::ParsedJob& req) {
                             } else if (option_key == "UndirectedEdges") {
                                 // Two-vertex edges are unordered pairs
                                 req.undirected_edges = value;
+                            } else if (option_key == "InjectiveVertices") {
+                                // Distinct LHS pattern variables must bind distinct vertices
+                                req.injective_vertices = value;
+                            } else if (option_key == "SymmetryBreaking") {
+                                // Emit only the lexicographically least match of each directed rule automorphism orbit
+                                req.symmetry_breaking = value;
                             } else {
                                 // AN OPTION THIS BUILD DOES NOT KNOW IS NAMED, NOT DROPPED.
                                 // Every branch above matches a specific key, so reaching here
@@ -1003,6 +1009,8 @@ static void configure_and_evolve(hgffi::ParsedJob& req, hypergraph::Hypergraph& 
     for (const hypergraph::RewriteRule& rule : build_rules(req)) engine.add_rule(rule);
     hg.set_undirected(req.undirected_edges);
     engine.set_undirected(req.undirected_edges);
+    engine.set_injective_vertices(req.injective_vertices);
+    engine.set_symmetry_breaking(req.symmetry_breaking);
 
     // GeodesicSources are given in the user's labels; initial_vertex_map translates them at the
     // geodesic block (initial vertices keep their engine ids through the evolution).

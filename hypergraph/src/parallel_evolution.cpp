@@ -2642,7 +2642,8 @@ void ParallelEvolutionEngine::execute_match_task(
                   state, step, rules_.size(), ctx.num_produced);
         find_delta_matches_indexed(delta_index_, rules_.data(), state, s.edges, cands, get_edge,
                                    get_signature, on_match, ctx.produced_edges,
-                                   ctx.num_produced, pairs);
+                                   ctx.num_produced, pairs,
+                                   injective_vertices_, symmetry_breaking_);
     } else {
         // FULL MATCHING MODE (initial state or forwarding disabled)
         HG_STAT(stats_.mine().full_pattern_matches.bump(1));
@@ -2677,7 +2678,8 @@ void ParallelEvolutionEngine::execute_match_task(
         DEBUG_LOG("SYNC_MATCH state=%u step=%u rules=%zu",
                   state, step, rules_.size());
         find_matches_indexed(seed_index_, rules_.data(), state, s.edges, cands, get_edge,
-                             get_signature, on_match, edges, pairs);
+                             get_signature, on_match, edges, pairs,
+                             injective_vertices_, symmetry_breaking_);
     }
 
     // Phase 2: Store all matches, then spawn all REWRITEs (BATCHED MODE ONLY)
@@ -2762,7 +2764,8 @@ void ParallelEvolutionEngine::execute_scan_task(const ScanTaskData& data) {
             for (uint8_t orient = 0; orient < 2; ++orient) {
                 if (!((omask >> orient) & 1u)) continue;
                 VariableBinding binding;
-                if (!validate_candidate(edge.vertices, edge.arity, pattern_edge, binding, orient))
+                if (!validate_candidate(edge.vertices, edge.arity, pattern_edge, binding, orient,
+                                        injective_vertices_))
                     continue;
                 HG_STAT(match_join_for(data.state)->trace.fetch_or(16u, std::memory_order_relaxed));
 
@@ -2811,7 +2814,7 @@ void ParallelEvolutionEngine::execute_scan_task(const ScanTaskData& data) {
                 if (!(omask & 1u)) continue;
                 VariableBinding binding;
                 if (!validate_candidate(edge.vertices, edge.arity, first_edge, binding,
-                                        orient))
+                                        orient, injective_vertices_))
                     continue;
 
                 ExpandTaskData expand_data;
@@ -2923,6 +2926,15 @@ void ParallelEvolutionEngine::execute_expand_task(const ExpandTaskData& data) {
 
             // Skip if already matched
             if (data.contains_edge(candidate)) return;
+            if (symmetry_breaking_ && !undirected_ && rule.sym.has_lt) {
+                uint8_t pat_so_far[MAX_PATTERN_EDGES];
+                for (uint8_t i = 0; i < data.num_matched; ++i)
+                    pat_so_far[i] = static_cast<uint8_t>(data.match_order[i] & kTaskPattern);
+                if (!hgcommon::directed_sym_early_ok(rule.sym, pattern_idx, candidate,
+                                                     data.matched_edges, pat_so_far,
+                                                     data.num_matched))
+                    return;
+            }
             HG_STAT(++seen);
             HG_STAT(match_join_for(data.state)->trace.fetch_or(512u, std::memory_order_relaxed));
 
@@ -2934,7 +2946,8 @@ void ParallelEvolutionEngine::execute_expand_task(const ExpandTaskData& data) {
             for (uint8_t orient = 0; omask != 0; ++orient, omask >>= 1) {
                 if (!(omask & 1u)) continue;
                 VariableBinding extended = data.binding;
-                if (!validate_candidate(edge.vertices, edge.arity, pattern_edge, extended, orient))
+                if (!validate_candidate(edge.vertices, edge.arity, pattern_edge, extended, orient,
+                                        injective_vertices_))
                     continue;
 
                 ExpandTaskData new_data = data;
@@ -3017,8 +3030,13 @@ bool ParallelEvolutionEngine::complete_match(const ExpandTaskData& data, MatchRe
     // promotes it to an immutable arena-resident MatchCore shared by forwarded copies.
     MatchCore core_tmp;
     core_tmp.rule_index = data.rule_index;
-    if (undirected_ && !undirected_rule_of(data, edges_in_order, core_tmp.rule_index))
+    if (undirected_) {
+        if (!undirected_rule_of(data, edges_in_order, core_tmp.rule_index)) return false;
+    } else if (symmetry_breaking_ &&
+               !hgcommon::directed_sym_orbit_least(rules_[data.rule_index].sym,
+                                                   data.num_pattern_edges, edges_in_order)) {
         return false;
+    }
     core_tmp.num_edges = data.num_pattern_edges;
     core_tmp.binding = data.binding;
     for (uint8_t i = 0; i < data.num_pattern_edges; ++i) {
@@ -3541,7 +3559,8 @@ void ParallelEvolutionEngine::match_held(StateId state, const MatchContext& ctx)
                                                                   : lineage_key(rule, edges, n),
                                             rule, edges, n);
                                },
-                               ctx.produced_edges, static_cast<uint8_t>(ctx.num_produced), pairs);
+                               ctx.produced_edges, static_cast<uint8_t>(ctx.num_produced), pairs,
+                               injective_vertices_, symmetry_breaking_);
     HG_STAT(stats_.mine().delta_pattern_matches.bump(1));
     match_join_for(state)->held = ctx.held;
 }
@@ -3690,7 +3709,8 @@ void ParallelEvolutionEngine::validate_state_at_drain(StateId state) {
 #endif
     };
     for (uint16_t r = 0; r < num_base_rules_; ++r)
-        find_matches(rules_[r], r, state, s.edges, cands, get_edge, get_signature, check);
+        find_matches(rules_[r], r, state, s.edges, cands, get_edge, get_signature, check,
+                     nullptr, nullptr, SIZE_MAX, injective_vertices_, symmetry_breaking_);
     if (missing > 0) validation_mismatches_.fetch_add(missing, std::memory_order_relaxed);
 }
 

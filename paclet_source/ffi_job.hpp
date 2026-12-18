@@ -125,6 +125,11 @@ struct ParsedJob {
     bool generational = false;
     // "UndirectedEdges": two-vertex edges are unordered pairs (hgcommon/undirected_core.hpp).
     bool undirected_edges = false;
+    // "InjectiveVertices": distinct LHS pattern variables must bind distinct vertices.
+    bool injective_vertices = false;
+    // "SymmetryBreaking": emit only the lexicographically least match of each directed rule
+    // automorphism orbit (hgcommon/directed_sym_core.hpp).
+    bool symmetry_breaking = false;
     // "EventOrderingFunction": SetReplace's ordering names, in priority order, and the order they
     // make (hgcommon::event_order_compare; 0: the option is absent or None). Each state's next
     // state applies its one match first in that order

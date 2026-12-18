@@ -9,6 +9,7 @@
 
 #include "types.hpp"
 #include "signature.hpp"
+#include "hgcommon/directed_sym_core.hpp"
 #include "hgcommon/undirected_core.hpp"
 
 namespace HG_NAMESPACE {
@@ -100,6 +101,10 @@ struct alignas(8) RewriteRule {
     // automorphisms (hgcommon/undirected_core.hpp). Zero for a directed rule. Filled by
     // expand_undirected_rules.
     hgcommon::UndirectedRuleInfo und;
+
+    // "SymmetryBreaking": directed rule automorphism pruning (hgcommon/directed_sym_core.hpp).
+    // Filled once in compute_var_counts; read only when symmetry breaking is enabled on a directed run.
+    hgcommon::DirectedSymInfo sym;
 
     // Default constructor
     RewriteRule();

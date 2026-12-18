@@ -564,6 +564,8 @@ public:
     LhsSignatureIndex delta_index_;
     LhsSignatureIndex seed_index_;
     bool undirected_{false};
+    bool injective_vertices_{false};
+    bool symmetry_breaking_{false};
     bool rules_expanded_{false};
     // order_rule_key of every table entry, for the held sets of "EventOrderingFunction".
     std::vector<uint32_t> order_rule_keys_;
@@ -1210,6 +1212,15 @@ public:
     // Set before the first evolve; the rules are expanded into their orientation variants then.
     void set_undirected(bool on) { undirected_ = on; }
     bool undirected() const { return undirected_; }
+
+    // "InjectiveVertices": distinct LHS pattern variables must bind distinct vertices.
+    void set_injective_vertices(bool on) { injective_vertices_ = on; }
+    bool injective_vertices() const { return injective_vertices_; }
+
+    // "SymmetryBreaking": emit only the lexicographically least match of each directed rule
+    // automorphism orbit (hgcommon/directed_sym_core.hpp).
+    void set_symmetry_breaking(bool on) { symmetry_breaking_ = on; }
+    bool symmetry_breaking() const { return symmetry_breaking_; }
     // The rule table the run matches and rewrites with (rules_).
     const std::vector<RewriteRule>& rule_table() const { return rules_; }
 

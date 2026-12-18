@@ -48,9 +48,42 @@
 #include "hgcommon/match_core.hpp"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace HG_NAMESPACE {
 namespace common {
+
+namespace detail {
+
+template <typename Ctx, typename = void>
+struct has_injective_vertices : std::false_type {};
+
+template <typename Ctx>
+struct has_injective_vertices<Ctx, std::void_t<decltype(std::declval<const Ctx&>().injective_vertices())>>
+    : std::true_type {};
+
+template <typename Ctx>
+HG_HD inline bool ctx_injective_vertices(const Ctx& ctx) {
+    if constexpr (has_injective_vertices<Ctx>::value) return ctx.injective_vertices();
+    else return false;
+}
+
+template <typename Ctx, typename St, typename EdgeIdT, typename = void>
+struct has_early_sym_ok : std::false_type {};
+
+template <typename Ctx, typename St, typename EdgeIdT>
+struct has_early_sym_ok<
+    Ctx, St, EdgeIdT,
+    std::void_t<decltype(std::declval<const Ctx&>().early_sym_ok(
+        uint8_t{}, EdgeIdT{}, std::declval<const St&>()))>> : std::true_type {};
+
+template <typename Ctx, typename St, typename EdgeIdT>
+HG_HD inline bool ctx_early_sym_ok(const Ctx& ctx, uint8_t p, EdgeIdT cid, const St& st) {
+    if constexpr (has_early_sym_ok<Ctx, St, EdgeIdT>::value) return ctx.early_sym_ok(p, cid, st);
+    else return true;
+}
+
+}  // namespace detail
 
 // Per-thread join state. Templated on the bounds so host and device can size it from their own
 // limits without a second definition.
@@ -196,6 +229,7 @@ HG_HD void join_dfs(const Ctx& ctx, St& st, Emit&& emit) {
     uint32_t saved[St::kMaxEdges];     // the mask before each depth's binding
     uint32_t flip_pending = 0;         // bit d: orientation 1 of st.matched[d] is pending
     const bool undirected = ctx.undirected();
+    const bool injective = detail::ctx_injective_vertices(ctx);
     {
         const uint8_t p = next_position();
         if (p == 0xFFu) return;        // every position bound but depth disagreed: emit nothing
@@ -227,6 +261,7 @@ HG_HD void join_dfs(const Ctx& ctx, St& st, Emit&& emit) {
             const auto cid = ctx.candidate_id(cand);
             if (!ctx.usable(cid)) continue;
             if (st.already_taken(cid)) continue;      // edge-injective
+            if (!detail::ctx_early_sym_ok(ctx, p, cid, st)) continue;
             if (undirected) {
                 const uint8_t omask = edge_orientation_mask(
                     true, ctx.edge_vertices(cand), ctx.edge_arity(cand), ctx.pattern_vars(p),
@@ -242,7 +277,7 @@ HG_HD void join_dfs(const Ctx& ctx, St& st, Emit&& emit) {
         saved[d] = st.bound_mask;
         if (!bind_pattern_edge_oriented(ctx.edge_vertices(cand), ctx.edge_arity(cand), orient,
                                         ctx.pattern_vars(p), ctx.pattern_arity(p),
-                                        st.binding, st.bound_mask)) {
+                                        st.binding, st.bound_mask, injective)) {
             // bind_pattern_edge may have bound some variables before hitting the mismatch.
             join_unbind_since(st, saved[d]);
             continue;
@@ -285,6 +320,7 @@ HG_HD bool join_seed(const Ctx& ctx, St& st, EdgeIdT anchor, uint8_t at_pattern,
         edge_orientation_mask(ctx.undirected(), ctx.edge_vertices(cand), ctx.edge_arity(cand),
                               ctx.pattern_vars(at_pattern), ctx.pattern_arity(at_pattern),
                               st.binding, st.bound_mask);
+    const bool injective = detail::ctx_injective_vertices(ctx);
     bool bound = false;
     for (uint8_t orient = 0; orient < 2; ++orient) {
         if (!((omask >> orient) & 1u)) continue;
@@ -293,7 +329,7 @@ HG_HD bool join_seed(const Ctx& ctx, St& st, EdgeIdT anchor, uint8_t at_pattern,
         if (!bind_pattern_edge_oriented(ctx.edge_vertices(cand), ctx.edge_arity(cand), orient,
                                         ctx.pattern_vars(at_pattern),
                                         ctx.pattern_arity(at_pattern), st.binding,
-                                        st.bound_mask)) {
+                                        st.bound_mask, injective)) {
             join_unbind_since(st, saved);
             continue;
         }

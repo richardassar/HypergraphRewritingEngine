@@ -908,3 +908,110 @@ TEST(PatternMatchingArity, SingleEdgeMatchesEqualBruteForceUpToArity16) {
     }
 }
 
+TEST(PatternMatching, InjectiveVerticesBlocksAliasing) {
+    // Rule {{0,1},{1,2}} -> {{0,2}} on 2-cycle {{0,1},{1,0}}:
+    // non-injective allows var 0 == var 2 (2 matches), injective requires distinct vertices (0 matches).
+    std::unique_ptr<Hypergraph> hg_heap = std::make_unique<Hypergraph>();
+    Hypergraph& hg = *hg_heap;
+    EdgeId e0 = hg.create_edge({0, 1});
+    EdgeId e1 = hg.create_edge({1, 0});
+    StateId s0 = hg.create_state({e0, e1});
+    const State& st = hg.get_state(s0);
+
+    auto get_sig = [&](EdgeId eid) -> const EdgeSignature& { return hg.edge_signature(eid); };
+    RewriteRule rule = make_rule(0).lhs({0, 1}).lhs({1, 2}).rhs({0, 2}).build();
+    size_t n_off = 0, n_on = 0;
+    find_matches(rule, 0, s0, st.edges, AncestryCandidates{&hg, s0, &st.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++n_off; },
+                 nullptr, nullptr, SIZE_MAX, false, false);
+    find_matches(rule, 0, s0, st.edges, AncestryCandidates{&hg, s0, &st.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++n_on; },
+                 nullptr, nullptr, SIZE_MAX, true, false);
+    EXPECT_EQ(n_off, 2u);
+    EXPECT_EQ(n_on, 0u);
+
+    // On 3-cycle {{0,1},{1,2},{2,0}}, all 3 distinct-vertex 2-paths still match under injective binding.
+    EdgeId c0 = hg.create_edge({10, 11});
+    EdgeId c1 = hg.create_edge({11, 12});
+    EdgeId c2 = hg.create_edge({12, 10});
+    StateId s1 = hg.create_state({c0, c1, c2});
+    const State& st1 = hg.get_state(s1);
+    size_t n_c3 = 0;
+    find_matches(rule, 0, s1, st1.edges, AncestryCandidates{&hg, s1, &st1.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++n_c3; },
+                 nullptr, nullptr, SIZE_MAX, true, false);
+    EXPECT_EQ(n_c3, 3u);
+}
+
+TEST(PatternMatching, DirectedSymmetryBreakingExactOrbits) {
+    std::unique_ptr<Hypergraph> hg_heap = std::make_unique<Hypergraph>();
+    Hypergraph& hg = *hg_heap;
+    auto get_sig = [&](EdgeId eid) -> const EdgeSignature& { return hg.edge_signature(eid); };
+
+    // 1. 4-star edge reversal (Aut = S_4, order 24): 24 matches -> 1 canonical match.
+    EdgeId e0 = hg.create_edge({1, 5});
+    EdgeId e1 = hg.create_edge({2, 5});
+    EdgeId e2 = hg.create_edge({3, 5});
+    EdgeId e3 = hg.create_edge({4, 5});
+    StateId s_star = hg.create_state({e0, e1, e2, e3});
+    const State& st_star = hg.get_state(s_star);
+
+    RewriteRule r_star = make_rule(0)
+        .lhs({0, 4}).lhs({1, 4}).lhs({2, 4}).lhs({3, 4})
+        .rhs({4, 0}).rhs({4, 1}).rhs({4, 2}).rhs({4, 3})
+        .build();
+    size_t star_off = 0, star_on = 0;
+    find_matches(r_star, 0, s_star, st_star.edges, AncestryCandidates{&hg, s_star, &st_star.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++star_off; },
+                 nullptr, nullptr, SIZE_MAX, false, false);
+    find_matches(r_star, 0, s_star, st_star.edges, AncestryCandidates{&hg, s_star, &st_star.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++star_on; },
+                 nullptr, nullptr, SIZE_MAX, false, true);
+    EXPECT_EQ(star_off, 24u);
+    EXPECT_EQ(star_on, 1u);
+
+    // 2. Asymmetric RHS (Aut = S_2 x S_2, order 4): 24 matches -> 6 distinct subset matches.
+    RewriteRule r_asym = make_rule(1)
+        .lhs({0, 4}).lhs({1, 4}).lhs({2, 4}).lhs({3, 4})
+        .rhs({4, 0}).rhs({4, 1}).rhs({2, 4}).rhs({3, 4})
+        .build();
+    size_t asym_off = 0, asym_on = 0;
+    find_matches(r_asym, 1, s_star, st_star.edges, AncestryCandidates{&hg, s_star, &st_star.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++asym_off; },
+                 nullptr, nullptr, SIZE_MAX, false, false);
+    find_matches(r_asym, 1, s_star, st_star.edges, AncestryCandidates{&hg, s_star, &st_star.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++asym_on; },
+                 nullptr, nullptr, SIZE_MAX, false, true);
+    EXPECT_EQ(asym_off, 24u);
+    EXPECT_EQ(asym_on, 6u);
+
+    // 3. Pure cyclic 3-cycle (Aut = C_3, no transpositions): 3 matches -> 1 canonical match.
+    EdgeId t0 = hg.create_edge({20, 21});
+    EdgeId t1 = hg.create_edge({21, 22});
+    EdgeId t2 = hg.create_edge({22, 20});
+    StateId s_c3 = hg.create_state({t0, t1, t2});
+    const State& st_c3 = hg.get_state(s_c3);
+    RewriteRule r_c3 = make_rule(2)
+        .lhs({0, 1}).lhs({1, 2}).lhs({2, 0})
+        .rhs({1, 0}).rhs({2, 1}).rhs({0, 2})
+        .build();
+    size_t c3_off = 0, c3_on = 0;
+    find_matches(r_c3, 2, s_c3, st_c3.edges, AncestryCandidates{&hg, s_c3, &st_c3.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++c3_off; },
+                 nullptr, nullptr, SIZE_MAX, false, false);
+    find_matches(r_c3, 2, s_c3, st_c3.edges, AncestryCandidates{&hg, s_c3, &st_c3.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++c3_on; },
+                 nullptr, nullptr, SIZE_MAX, false, true);
+    EXPECT_EQ(c3_off, 3u);
+    EXPECT_EQ(c3_on, 1u);
+}
+

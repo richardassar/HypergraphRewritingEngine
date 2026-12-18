@@ -136,6 +136,8 @@ OPTIONS = {
     "show_genesis_events": ("ShowGenesisEvents", _bool),
     "explore_from_canonical_states_only": ("ExploreFromCanonicalStatesOnly", _bool),
     "undirected_edges": ("UndirectedEdges", _bool),
+    "injective_vertices": ("InjectiveVertices", _bool),
+    "symmetry_breaking": ("SymmetryBreaking", _bool),
     "generational": ("Generational", _bool),
     "event_ordering_function": ("EventOrderingFunction", _event_ordering),
     "max_successor_states_per_parent": ("MaxSuccessorStatesPerParent", _count),

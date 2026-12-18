@@ -81,6 +81,8 @@ Every array is a read-only NumPy view of the reply the engine built; nothing is 
 | `show_genesis_events` | `"ShowGenesisEvents"` | bool |
 | `explore_from_canonical_states_only` | `"ExploreFromCanonicalStatesOnly"` | bool |
 | `undirected_edges` | `"UndirectedEdges"` | bool |
+| `injective_vertices` | `"InjectiveVertices"` | bool |
+| `symmetry_breaking` | `"SymmetryBreaking"` | bool |
 | `generational` | `"Generational"` | bool |
 | `event_ordering_function` | `"EventOrderingFunction"` | `None`, `"Automatic"`, an ordering name or a list of them |
 | `max_successor_states_per_parent` | `"MaxSuccessorStatesPerParent"` | int, 0 is no cap |

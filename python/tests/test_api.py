@@ -218,3 +218,33 @@ def test_an_evolution_branchial_graph_asks_for_every_step(monkeypatch):
     assert job["Options"]["BranchialStep"] == 0
     job = hg.encode_job(CHAIN, [[1, 2]], 2, graph_properties=["StatesGraph"])
     assert job["Options"]["BranchialStep"] == -1
+
+
+def test_injective_vertices_and_symmetry_breaking():
+    """InjectiveVertices forbids distinct pattern variables binding the same vertex;
+    SymmetryBreaking emits one canonical match per directed rule automorphism orbit."""
+    # InjectiveVertices: {{1,2},{2,3}} -> {{1,3}} on 2-cycle {{1,2},{2,1}}
+    r_off = hg.evolve([([[1, 2], [2, 3]], [[1, 3]])], [[1, 2], [2, 1]], 1, injective_vertices=False)
+    r_on = hg.evolve([([[1, 2], [2, 3]], [[1, 3]])], [[1, 2], [2, 1]], 1, injective_vertices=True)
+    assert r_off.num_events == 2 and r_on.num_events == 0
+
+    # SymmetryBreaking: S_4 4-star (24 -> 1), C_3 triangle (3 -> 1), S_2 x S_2 asym RHS (24 -> 6)
+    star4 = [[1, 5], [2, 5], [3, 5], [4, 5]]
+    rule4 = ([[1, 5], [2, 5], [3, 5], [4, 5]], [[5, 1], [5, 2], [5, 3], [5, 4]])
+    assert hg.evolve([rule4], star4, 1, symmetry_breaking=False).num_events == 24
+    assert hg.evolve([rule4], star4, 1, symmetry_breaking=True).num_events == 1
+
+    rule_c3 = ([[1, 2], [2, 3], [3, 1]], [[2, 1], [3, 2], [1, 3]])
+    assert hg.evolve([rule_c3], [[1, 2], [2, 3], [3, 1]], 1, symmetry_breaking=False).num_events == 3
+    assert hg.evolve([rule_c3], [[1, 2], [2, 3], [3, 1]], 1, symmetry_breaking=True).num_events == 1
+
+    rule_asym = ([[1, 5], [2, 5], [3, 5], [4, 5]], [[5, 1], [5, 2], [3, 5], [4, 5]])
+    assert hg.evolve([rule_asym], star4, 1, symmetry_breaking=False).num_events == 24
+    assert hg.evolve([rule_asym], star4, 1, symmetry_breaking=True).num_events == 6
+
+    # Multiway canonical states agree on K_{4,4} at depth 2 with 438x fewer redundant events
+    k44 = [[b, a] for a in range(1, 5) for b in range(5, 9)]
+    m_off = hg.evolve([rule4], k44, 2, canonicalize_states="Full", symmetry_breaking=False)
+    m_on = hg.evolve([rule4], k44, 2, canonicalize_states="Full", symmetry_breaking=True)
+    assert m_off.num_states == m_on.num_states == 3
+    assert m_off.num_events == 7008 and m_on.num_events == 16

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include "hgcommon/core.hpp"
+#include "hgcommon/portable_intrinsics.hpp"
 
 namespace HG_NAMESPACE {
 namespace common {
@@ -34,7 +35,8 @@ namespace common {
 HG_HD inline bool bind_pattern_edge(
     const VertexId* edge_verts, uint8_t edge_arity,
     const uint8_t* pattern_vars, uint8_t pattern_arity,
-    VertexId* binding, uint32_t& bound_mask)
+    VertexId* binding, uint32_t& bound_mask,
+    bool injective_vertices = false)
 {
     if (edge_arity != pattern_arity) return false;
     for (uint8_t i = 0; i < edge_arity; ++i) {
@@ -43,6 +45,12 @@ HG_HD inline bool bind_pattern_edge(
         if (bound_mask & bit) {
             if (binding[var] != edge_verts[i]) return false;
         } else {
+            if (injective_vertices) {
+                const VertexId v = edge_verts[i];
+                for (uint32_t m = bound_mask; m; m &= m - 1) {
+                    if (binding[ctz(m)] == v) return false;
+                }
+            }
             binding[var] = edge_verts[i];
             bound_mask |= bit;
         }
@@ -76,14 +84,15 @@ HG_HD inline uint8_t edge_orientation_mask(bool undirected, const VertexId* edge
 HG_HD inline bool bind_pattern_edge_oriented(
     const VertexId* edge_verts, uint8_t edge_arity, uint8_t orient,
     const uint8_t* pattern_vars, uint8_t pattern_arity,
-    VertexId* binding, uint32_t& bound_mask)
+    VertexId* binding, uint32_t& bound_mask,
+    bool injective_vertices = false)
 {
     if (orient == 0)
         return bind_pattern_edge(edge_verts, edge_arity, pattern_vars, pattern_arity, binding,
-                                 bound_mask);
+                                 bound_mask, injective_vertices);
     const VertexId reversed[2] = {edge_verts[1], edge_verts[0]};
     return bind_pattern_edge(reversed, edge_arity, pattern_vars, pattern_arity, binding,
-                             bound_mask);
+                             bound_mask, injective_vertices);
 }
 
 }  // namespace common

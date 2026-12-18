@@ -25,6 +25,7 @@ void RewriteRule::compute_var_counts() {
     compute_match_order();
 
     for (uint8_t i = 0; i < num_lhs_edges; ++i) lhs_sig[i] = lhs[i].signature();
+    hgcommon::compute_directed_sym(lhs, num_lhs_edges, rhs, num_rhs_edges, sym);
 }
 
 int RewriteRule::edge_constraint_score(uint8_t e) const {
@@ -309,11 +310,13 @@ bool validate_candidate(
     uint8_t edge_arity,
     const PatternEdge& pattern_edge,
     VariableBinding& binding,
-    uint8_t orient
+    uint8_t orient,
+    bool injective_vertices
 ) {
     return hgcommon::bind_pattern_edge_oriented(edge_vertices, edge_arity, orient,
                                                 pattern_edge.vars, pattern_edge.arity,
-                                                binding.bindings, binding.bound_mask);
+                                                binding.bindings, binding.bound_mask,
+                                                injective_vertices);
 }
 
 }  // namespace engine

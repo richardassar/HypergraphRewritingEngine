@@ -117,7 +117,8 @@ bool validate_candidate(
     uint8_t edge_arity,
     const PatternEdge& pattern_edge,
     VariableBinding& binding,
-    uint8_t orient = 0
+    uint8_t orient = 0,
+    bool injective_vertices = false
 );
 
 // =============================================================================
@@ -150,6 +151,8 @@ struct PatternMatchingContext {
     std::atomic<bool>* should_terminate;
     std::atomic<size_t>* matches_found;
     size_t max_matches;
+    bool injective_vertices;
+    bool symmetry_breaking;
 
     // Match callback: called for each complete match
     // Signature: void(rule_index, edges_in_pattern_order, num_edges, binding, state_id)
@@ -165,7 +168,9 @@ struct PatternMatchingContext {
         const AncestryCandidates* cands,
         EdgeAccessor accessor,
         SignatureAccessor sig_accessor,
-        MatchCallback callback
+        MatchCallback callback,
+        bool injective = false,
+        bool sym_break = false
     )
         : rule(r)
         , rule_index(ridx)
@@ -177,6 +182,8 @@ struct PatternMatchingContext {
         , should_terminate(nullptr)
         , matches_found(nullptr)
         , max_matches(SIZE_MAX)
+        , injective_vertices(injective)
+        , symmetry_breaking(sym_break)
         , on_match(callback)
     {}
 };
@@ -324,6 +331,12 @@ struct HostJoinContext {
     }
 
     bool undirected() const { return Undirected; }
+    bool injective_vertices() const { return mc->injective_vertices; }
+    bool early_sym_ok(uint8_t p, EdgeId cid, const JoinState& st) const {
+        if constexpr (Undirected) return true;
+        if (!mc->symmetry_breaking) return true;
+        return hgcommon::directed_sym_early_ok(mc->rule->sym, p, cid, st.matched, st.pattern, st.depth);
+    }
 
     // A depth's candidates are generated when the depth is opened and read back one at a time.
     // generate_candidates walks its indices through callbacks, so the cursor holds the list the
@@ -388,12 +401,17 @@ void emit_match(PatternMatchingContext<EdgeAccessor, SignatureAccessor>& mc,
     // Undirected: the match is emitted under its orientation variant, or not at all when an
     // automorphic match is emitted in its place.
     uint32_t rule_id = mc.rule_index;
-    if (mc.rule->und.undirected &&
-        !hgcommon::undirected_resolve(
-            mc.rule->und, mc.rule_index, mc.rule->num_lhs_edges, edges_in_order, st.binding,
-            hgcommon::undirected_mask_of_positions(mc.rule->und, st.reversed_mask),
-            [&](EdgeId e) { return mc.get_edge(e).vertices[0]; }, rule_id))
+    if (mc.rule->und.undirected) {
+        if (!hgcommon::undirected_resolve(
+                mc.rule->und, mc.rule_index, mc.rule->num_lhs_edges, edges_in_order, st.binding,
+                hgcommon::undirected_mask_of_positions(mc.rule->und, st.reversed_mask),
+                [&](EdgeId e) { return mc.get_edge(e).vertices[0]; }, rule_id))
+            return;
+    } else if (mc.symmetry_breaking &&
+               !hgcommon::directed_sym_orbit_least(mc.rule->sym, mc.rule->num_lhs_edges,
+                                                   edges_in_order)) {
         return;
+    }
 
     if (mc.on_match) {
         // Only the BOUND variables are copied across. The join's unwind restores the mask and
@@ -462,12 +480,15 @@ void find_matches(
     MatchCallback&& on_match,
     std::atomic<bool>* should_terminate = nullptr,
     std::atomic<size_t>* matches_found = nullptr,
-    size_t max_matches = SIZE_MAX
+    size_t max_matches = SIZE_MAX,
+    bool injective_vertices = false,
+    bool symmetry_breaking = false
 ) {
     PatternMatchingContext<EdgeAccessor, SignatureAccessor> ctx(
         &rule, rule_index, state_id, &state_edges,
         &candidates, get_edge, get_signature,
-        std::forward<MatchCallback>(on_match)
+        std::forward<MatchCallback>(on_match),
+        injective_vertices, symmetry_breaking
     );
 
     ctx.should_terminate = should_terminate;
@@ -883,7 +904,9 @@ void find_delta_matches_indexed(
     MatchCallback&& on_match,
     const EdgeId* produced_edges,
     uint8_t num_produced,
-    KeyVec& keys
+    KeyVec& keys,
+    bool injective_vertices = false,
+    bool symmetry_breaking = false
 ) {
     delta_pairs(index, state_edges, candidates, get_edge, get_signature, produced_edges,
                 num_produced, keys);
@@ -893,7 +916,8 @@ void find_delta_matches_indexed(
     PatternMatchingContext<EdgeAccessor, SignatureAccessor> ctx(
         &rules[first], first, state_id, &state_edges,
         &candidates, get_edge, get_signature,
-        std::forward<MatchCallback>(on_match)
+        std::forward<MatchCallback>(on_match),
+        injective_vertices, symmetry_breaking
     );
     for (const uint64_t key : keys) {
         const uint16_t r = LhsSignatureIndex::key_rule(key);
@@ -1040,7 +1064,9 @@ void find_matches_indexed(
     SignatureAccessor get_signature,
     MatchCallback&& on_match,
     StateEdges& edges,
-    KeyVec& keys
+    KeyVec& keys,
+    bool injective_vertices = false,
+    bool symmetry_breaking = false
 ) {
     seed_pairs(index, state_edges, get_edge, get_signature, edges, keys);
     if (keys.empty()) return;
@@ -1049,7 +1075,8 @@ void find_matches_indexed(
     PatternMatchingContext<EdgeAccessor, SignatureAccessor> ctx(
         &rules[first], first, state_id, &state_edges,
         &candidates, get_edge, get_signature,
-        std::forward<MatchCallback>(on_match)
+        std::forward<MatchCallback>(on_match),
+        injective_vertices, symmetry_breaking
     );
     for (const uint64_t key : keys) {
         const uint16_t r = LhsSignatureIndex::key_rule(key);
