@@ -1374,8 +1374,7 @@ void ParallelEvolutionEngine::execute_generation_task(StateId state, uint32_t st
     const GenerationResult r = rewriter_.apply_generation(
         state, g.data(), static_cast<uint32_t>(g.size()), step);
     if (r.raw_state == INVALID_ID) return;
-    total_rewrites_.fetch_add(r.num_events, std::memory_order_relaxed);
-    total_events_.fetch_add(r.num_events, std::memory_order_relaxed);
+    add_rewrites(r.num_events);
     submit_match_task(r.raw_state, step + 1);
 }
 
@@ -2345,8 +2344,7 @@ void ParallelEvolutionEngine::execute_rewrite_task(const MatchRecord& match, uin
         bf_path_key_[rr.raw_state] = bf_next_.path_key;
     }
 
-    total_rewrites_.fetch_add(1, std::memory_order_relaxed);
-    total_events_.fetch_add(1, std::memory_order_relaxed);
+    add_rewrites(1);
 
     // Emit visualization events for canonical states only
 #ifdef HYPERGRAPH_ENABLE_VISUALIZATION
@@ -3384,7 +3382,11 @@ bool ParallelEvolutionEngine::continuable() const { return continuable_; }
 size_t ParallelEvolutionEngine::total_matches() const { return total_matches_found_.load(std::memory_order_relaxed); }
 #endif
 
-size_t ParallelEvolutionEngine::total_rewrites() const { return total_rewrites_.load(std::memory_order_relaxed); }
+size_t ParallelEvolutionEngine::total_rewrites() const {
+    size_t total = 0;
+    for (int i = 0; i < kCounterSlots; ++i) total += counter_read(rewrite_counts_[i].rewrites);
+    return total;
+}
 
 size_t ParallelEvolutionEngine::pending_jobs() const { return job_system_ ? job_system_->get_pending_count() : 0; }
 

@@ -128,7 +128,7 @@ private:
     };
 #endif
 
-    struct WorkerData {
+    struct alignas(hgcommon::kDestructiveLine) WorkerData {
         WorkStealingDeque<JobRaw> deque;
         // The worker's OS thread. Under HG_VERIFICATION it is a pthread_t spawned with
         // pthread_create, which is the primitive the model checker models
@@ -139,8 +139,13 @@ private:
         // no memory any other thread reads.
         WorkerThread thread;
         std::atomic<bool> stop{false};
-        std::atomic<size_t> jobs_executed{0};
+        // Worker-owned progress counters on a dedicated cache line: only this worker mutates
+        // them (relaxed load + release store, zero lock prefix); other threads read them only
+        // during quiescence checks or end-of-run statistics.
+        alignas(hgcommon::kDestructiveLine) std::atomic<size_t> submitted{0};
+        std::atomic<size_t> completed{0};
         std::atomic<size_t> jobs_executing{0};
+        std::atomic<size_t> jobs_executed{0};
         std::atomic<size_t> jobs_stolen{0};
         // Of those, the ones taken from a worker sharing this one's last-level cache. The
         // ratio to jobs_stolen is how a run reports whether the locality preference found
@@ -163,6 +168,13 @@ private:
         // when none. Owner-only.
         unsigned last_victim = ~0u;
         unsigned self = 0;   // this worker's index; written by build_domain_map
+        // Owner-private batch buffer populated by steal_batch_from(): extra stolen jobs run
+        // directly without re-entering the Chase-Lev deque (zero pop() seq_cst fences and no
+        // double-stealing). Written only by this worker; local_batch_n is atomic for quiescent
+        // inspection.
+        static constexpr size_t kMaxLocalBatch = 7;
+        JobRaw local_batch[kMaxLocalBatch]{};
+        std::atomic<uint8_t> local_batch_n{0};
         explicit WorkerData(size_t cap) : deque(cap) {}
     };
 
@@ -215,8 +227,11 @@ private:
     size_t queue_capacity_;
     std::atomic<bool> is_running_{false};
 
-    std::atomic<size_t> total_submitted_{0};
-    std::atomic<size_t> total_completed_{0};
+    // Off-worker submission/completion totals (seeding from the caller thread, serial mode,
+    // or non-worker inline fallback). Worker-originated submits and completions live in each
+    // worker's private WorkerData cache line to eliminate global counter bouncing.
+    alignas(hgcommon::kDestructiveLine) std::atomic<size_t> ext_submitted_{0};
+    alignas(hgcommon::kDestructiveLine) std::atomic<size_t> ext_completed_{0};
     // How many workers are parked. Submitting is the hot path and parking is rare, so this
     // exists to keep the common submit free of any read-modify-write: with nobody parked
     // there is nobody to wake, and the counter bump and notify are both skipped.
@@ -620,6 +635,37 @@ private:
     // `more` is set when the queue the job came from still holds work after the take -- two jobs
     // for a worker's deque, whose owner takes the next one itself -- which is the throttle's
     // condition for waking the next worker (ParkGate::search_found).
+    // Steal one job from `victim`. When the host has multiple LLC domains (!peer_begin_.empty())
+    // and the steal crosses domains (!near), pull up to 3 extra jobs (half of remaining backlog)
+    // into `data`'s private batch buffer to amortize cross-fabric transfers while bounding tail
+    // load imbalance; single-LLC and intra-LLC steals take one job for optimal load balance.
+    JobRaw steal_batch_from(WorkerData* data, WorkerData* victim, bool near, bool& more) {
+        JobRaw first = victim->deque.steal_if_nonempty();
+        if (!first) return nullptr;
+        size_t taken = 1;
+        if (!near && !peer_begin_.empty()) {
+            const size_t avail = victim->deque.size();
+            if (avail >= 4) {
+                constexpr size_t kCrossDomainBatch = 3;
+                const size_t want = std::min(kCrossDomainBatch, avail / 2);
+                uint8_t bn = data->local_batch_n.load(std::memory_order_relaxed);
+                for (size_t k = 0; k < want && bn < WorkerData::kMaxLocalBatch; ++k) {
+                    JobRaw extra = victim->deque.steal();
+                    if (!extra) break;
+                    data->local_batch[bn++] = extra;
+                    ++taken;
+                }
+                if (bn) data->local_batch_n.store(bn, std::memory_order_release);
+            }
+        }
+        HG_STAT(data->jobs_stolen.fetch_add(taken, std::memory_order_relaxed));
+        HG_STAT(if (near) data->jobs_stolen_near.fetch_add(taken, std::memory_order_relaxed));
+        (void)near;
+        (void)taken;
+        more = victim->deque.size() >= 2;
+        return first;
+    }
+
     JobRaw steal_work(WorkerData* data, uint64_t& rng, size_t self, bool& more) {
         size_t n = workers_.size();
         [[maybe_unused]] size_t attempts = 0;
@@ -629,11 +675,8 @@ private:
             for (unsigned attempt = 0; attempt < span; ++attempt) {
                 WorkerData* victim = workers_[peers_[lo + hgcommon::splitmix64(++rng) % span]].get();
                 HG_STAT(++attempts);
-                if (JobRaw j = victim->deque.steal_if_nonempty()) {
-                    HG_STAT(data->jobs_stolen.fetch_add(1, std::memory_order_relaxed));
-                    HG_STAT(data->jobs_stolen_near.fetch_add(1, std::memory_order_relaxed));
+                if (JobRaw j = steal_batch_from(data, victim, /*near=*/true, more)) {
                     HG_STAT(count_steals(data, attempts, true));
-                    more = victim->deque.size() >= 2;
                     return j;
                 }
             }
@@ -653,10 +696,8 @@ private:
                     const unsigned v = static_cast<unsigned>(hgcommon::ctz64(part));
                     WorkerData* victim = workers_[v].get();
                     HG_STAT(++attempts);
-                    if (JobRaw j = victim->deque.steal_if_nonempty()) {
-                        HG_STAT(data->jobs_stolen.fetch_add(1, std::memory_order_relaxed));
+                    if (JobRaw j = steal_batch_from(data, victim, /*near=*/false, more)) {
                         HG_STAT(count_steals(data, attempts, true));
-                        more = victim->deque.size() >= 2;
                         data->last_victim = v;
                         return j;
                     }
@@ -668,10 +709,8 @@ private:
                 WorkerData* victim = workers_[hgcommon::splitmix64(++rng) % n].get();
                 if (victim == data) continue;
                 HG_STAT(++attempts);
-                if (JobRaw j = victim->deque.steal_if_nonempty()) {
-                    HG_STAT(data->jobs_stolen.fetch_add(1, std::memory_order_relaxed));
+                if (JobRaw j = steal_batch_from(data, victim, /*near=*/false, more)) {
                     HG_STAT(count_steals(data, attempts, true));
-                    more = victim->deque.size() >= 2;
                     return j;
                 }
             }
@@ -719,7 +758,11 @@ private:
     void run_job(WorkerData* data, JobRaw job, bool recycle_scratch = true) {
         HG_STAT(if (job->runs.fetch_add(1, std::memory_order_acq_rel) != 0)
                     double_executions_.fetch_add(1, std::memory_order_relaxed));
-        if (data) data->jobs_executing.fetch_add(1);
+        size_t exec_before = 0;
+        if (data) {
+            exec_before = data->jobs_executing.load(std::memory_order_relaxed);
+            data->jobs_executing.store(exec_before + 1, std::memory_order_release);
+        }
         // After an error the job is discarded unrun, so the queues drain without running the
         // jobs they hold or the children those would submit.
         run_latched([&] {
@@ -728,30 +771,19 @@ private:
         delete job;
         if (recycle_scratch && on_job_complete_) run_latched(on_job_complete_);  // recycle per-worker scratch
         if (data) {
-            data->jobs_executing.fetch_sub(1);
-            HG_STAT(data->jobs_executed.fetch_add(1, std::memory_order_relaxed));
-        }
-
-        // Notify the completion waiter only at quiescence (this job brings completed up to
-        // submitted), not on every job.
-        //
-        // THE ORDER IS THE MECHANISM, and the wake is only an optimisation. Bumping the sequence
-        // BEFORE reading the waiter count is what makes a stale read of that count harmless: a
-        // waiter that already sampled the old sequence finds it stale and re-checks rather than
-        // parking, and one that has not yet sampled reads the new value. The waiter parks on this
-        // very word under a value compare, so the write this might miss is the one it compares
-        // against.
-        //
-        // No StoreLoad barrier is needed between the two, and that is checked rather than
-        // assumed: with the barrier removed a model checker cannot tell the two apart. Inverting
-        // the order -- decide the wake, then publish -- is what would lose the wakeup, and is why
-        // it is written this way round.
-        const size_t done = total_completed_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (done == total_submitted_.load(std::memory_order_acquire)) {
-            // Bump before notifying: a waiter that sampled the old value finds it stale and
-            // re-checks instead of sleeping through the event it was waiting for.
-            quiescence_seq_.fetch_add(1, std::memory_order_release);
-            if (completion_waiters_.load(std::memory_order_acquire) > 0) {
+            // Publish completion before clearing jobs_executing so any quiescence scan that
+            // observes jobs_executing == 0 also observes this job's completed increment.
+            data->completed.store(data->completed.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_release);
+            data->jobs_executing.store(exec_before, std::memory_order_release);
+            HG_STAT(data->jobs_executed.store(
+                data->jobs_executed.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed));
+        } else {
+            ext_completed_.fetch_add(1, std::memory_order_seq_cst);
+            if (!serial_ && completion_waiters_.load(std::memory_order_acquire) > 0 &&
+                is_quiescent()) {
+                quiescence_seq_.fetch_add(1, std::memory_order_release);
                 hgcommon::unpark_all(quiescence_seq_);
             }
         }
@@ -779,6 +811,14 @@ private:
 
         while (true) {
             if (JobRaw job = data->deque.pop()) {               // own work (LIFO)
+                HG_STAT(data->woke = false);
+                woken = false;
+                run_job(data, job);
+                continue;
+            }
+            if (uint8_t bn = data->local_batch_n.load(std::memory_order_relaxed)) {
+                JobRaw job = data->local_batch[bn - 1];
+                data->local_batch_n.store(static_cast<uint8_t>(bn - 1), std::memory_order_release);
                 HG_STAT(data->woke = false);
                 woken = false;
                 run_job(data, job);
@@ -846,6 +886,15 @@ private:
                 [&] {
                     const bool keep = error_type_.load(std::memory_order_acquire) == ErrorType::None &&
                                       !data->stop.load(std::memory_order_acquire);
+                    // Runs after ParkGate's seq_cst barrier and empty find_work_exhaustive():
+                    // when the last worker enters idle, verify quiescence and wake waiters.
+                    if (keep &&
+                        park_gate_.idle_workers() == static_cast<int>(workers_.size()) &&
+                        completion_waiters_.load(std::memory_order_acquire) > 0 &&
+                        is_quiescent()) {
+                        quiescence_seq_.fetch_add(1, std::memory_order_release);
+                        hgcommon::unpark_all(quiescence_seq_);
+                    }
                     HG_STAT(if (keep) {
                         if (data->woke) data->wakes_empty.fetch_add(1, std::memory_order_relaxed);
                         parked = true;
@@ -878,6 +927,9 @@ private:
     void drain_and_delete() {
         for (auto& w : workers_) {
             while (JobRaw j = w->deque.pop()) delete j;
+            uint8_t bn = w->local_batch_n.load(std::memory_order_relaxed);
+            while (bn > 0) delete w->local_batch[--bn];
+            w->local_batch_n.store(0, std::memory_order_relaxed);
         }
         while (auto opt = injector_.try_pop_front()) delete *opt;
     }
@@ -1003,8 +1055,8 @@ public:
           num_threads_(serial || !hgcommon::build_has_threads ? 0
                               : (num_threads == 0 ? hgcommon::default_worker_count()
                                                   : num_threads)),
-          queue_capacity_(queue_capacity == 0 ? HG_JOB_QUEUE_CAPACITY : queue_capacity),
-          serial_(serial || !hgcommon::build_has_threads) {
+          serial_(serial || !hgcommon::build_has_threads),
+          queue_capacity_(queue_capacity == 0 ? HG_JOB_QUEUE_CAPACITY : queue_capacity) {
         if (!serial_ && num_threads_ == 0) num_threads_ = 1;
         workers_.reserve(num_threads_);
         for (size_t i = 0; i < num_threads_; ++i) {
@@ -1068,8 +1120,8 @@ public:
 
     void start() {
         if (is_running_.load()) return;
-        total_submitted_.store(0);
-        total_completed_.store(0);
+        ext_submitted_.store(0, std::memory_order_relaxed);
+        ext_completed_.store(0, std::memory_order_relaxed);
         late_submits_.store(0, std::memory_order_relaxed);
         double_executions_.store(0, std::memory_order_relaxed);
         abandoned_at_quiescence_.store(0, std::memory_order_relaxed);
@@ -1079,6 +1131,9 @@ public:
 
         for (size_t i = 0; i < workers_.size(); ++i) {
             workers_[i]->stop.store(false, std::memory_order_relaxed);
+            workers_[i]->submitted.store(0, std::memory_order_relaxed);
+            workers_[i]->completed.store(0, std::memory_order_relaxed);
+            workers_[i]->jobs_executing.store(0, std::memory_order_relaxed);
         }
 #if HG_ENGINE_STATS
         for (auto& w : workers_) {
@@ -1156,12 +1211,22 @@ public:
         is_running_.store(false);
     }
 
+    void record_submit() {
+        if (!serial_ && t_sys_ == this && t_worker_ != nullptr) {
+            t_worker_->submitted.store(
+                t_worker_->submitted.load(std::memory_order_relaxed) + 1,
+                std::memory_order_release);
+        } else {
+            ext_submitted_.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+
     // ScheduleMode is accepted for API compatibility; work-stealing serves a worker's
     // own deque LIFO and the injector FIFO.
     void submit(JobPtr<JobType> job, ScheduleMode mode = ScheduleMode::LIFO) {
         (void)mode;
         if (!is_running_.load()) throw std::runtime_error("JobSystem is not running");
-        total_submitted_.fetch_add(1);
+        record_submit();
         enqueue(job.release());
     }
 
@@ -1169,7 +1234,7 @@ public:
         (void)mode;
         if (!is_running_.load()) throw std::runtime_error("JobSystem is not running");
         if (worker_id >= workers_.size()) throw std::out_of_range("Invalid worker ID");
-        total_submitted_.fetch_add(1);
+        record_submit();
         enqueue(job.release());  // worker_id is an affinity hint only under work-stealing
     }
 
@@ -1239,22 +1304,40 @@ public:
 
 private:
     // True when all submitted work has completed and nothing is queued or executing.
+    // Two consecutive snapshots of the monotonic per-worker counters establish a linearizable
+    // quiescent window without touching shared atomics on the submission/completion hot path.
     bool is_quiescent() {
-        if (total_submitted_.load() != total_completed_.load()) return false;
-        if (!injector_.empty()) return false;
-        for (const auto& worker : workers_) {
-            if (!worker->deque.empty() || worker->jobs_executing.load() > 0) return false;
-        }
-        std::atomic_thread_fence(std::memory_order_acquire);
-        return total_submitted_.load() == total_completed_.load();
+        auto snapshot = [&](size_t& sub, size_t& comp) -> bool {
+            if (!injector_.empty()) return false;
+            sub = ext_submitted_.load(std::memory_order_acquire);
+            comp = ext_completed_.load(std::memory_order_acquire);
+            for (const auto& worker : workers_) {
+                if (worker->jobs_executing.load(std::memory_order_acquire) != 0) return false;
+                if (worker->local_batch_n.load(std::memory_order_acquire) != 0) return false;
+                if (!worker->deque.empty()) return false;
+                sub += worker->submitted.load(std::memory_order_acquire);
+                comp += worker->completed.load(std::memory_order_acquire);
+            }
+            return sub == comp;
+        };
+        size_t sub1 = 0, comp1 = 0;
+        if (!snapshot(sub1, comp1)) return false;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        size_t sub2 = 0, comp2 = 0;
+        if (!snapshot(sub2, comp2)) return false;
+        return sub1 == sub2 && comp1 == comp2;
     }
 
 public:
     size_t get_num_workers() const { return workers_.size(); }
 
     size_t get_pending_count() const {
-        size_t s = total_submitted_.load(std::memory_order_relaxed);
-        size_t c = total_completed_.load(std::memory_order_relaxed);
+        size_t s = ext_submitted_.load(std::memory_order_relaxed);
+        size_t c = ext_completed_.load(std::memory_order_relaxed);
+        for (const auto& worker : workers_) {
+            s += worker->submitted.load(std::memory_order_relaxed);
+            c += worker->completed.load(std::memory_order_relaxed);
+        }
         return s > c ? s - c : 0;
     }
 

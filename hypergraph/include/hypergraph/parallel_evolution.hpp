@@ -1167,11 +1167,20 @@ private:
         int uncaught_at_entry_;
     };
 
-    // Statistics (atomics for thread-safety)
-    // Four hot counters in 32 bytes would share a line; one each (see EvolutionStats).
+    // Per-worker rewrite counts (kCounterSlots: owned slots use plain load+store, shared
+    // fallback slot uses atomic fetch_add). Keeps rewrite accounting off any shared cache line.
+    struct alignas(hgcommon::kDestructiveLine) RewriteCountSlot {
+        size_t rewrites = 0;
+    };
+    std::unique_ptr<RewriteCountSlot[]> rewrite_counts_ =
+        std::make_unique<RewriteCountSlot[]>(kCounterSlots);
+    void add_rewrites(size_t n) {
+        const int slot = counter_slot();
+        counter_add(rewrite_counts_[slot].rewrites, slot, n);
+    }
+
+    // Stats-only counters (atomics for thread-safety).
     alignas(hgcommon::kDestructiveLine) std::atomic<size_t> total_matches_found_{0};
-    alignas(hgcommon::kDestructiveLine) std::atomic<size_t> total_rewrites_{0};
-    alignas(hgcommon::kDestructiveLine) std::atomic<size_t> total_events_{0};
     alignas(hgcommon::kDestructiveLine) std::atomic<size_t> rejected_duplicates_{0};
 
     // Evolution statistics
