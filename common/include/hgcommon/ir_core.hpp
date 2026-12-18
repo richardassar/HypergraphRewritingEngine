@@ -129,10 +129,11 @@ HG_HD inline uint64_t ir_search_words(uint32_t n_verts, uint32_t n_edges,
       + e + e + e                           // inc_edges, edge_epoch, form_order
       + n + n + 2 * n                       // touched, on_touched, torder (2n: sort scratch)
       + n + n + (n + 1) + 2 * (occ + e)     // sig_off, sig_cnt, gstart, sig_buf as uint64
-      + n + n + n + n + n + n               // path, first_path, labeling, first_labeling, inv, best_lab
+      + n + n + n + n + n + n + n           // path, first_path, best_path, labeling, first_labeling, inv, best_lab
       + 4 * n + 3 * n                       // the in-place partition (lab, pos, cell_of, clen_at) + trail
       + 3 * (occ + e) + e                   // cur_form, best_form, first_form, best_order
-      + d * ir_depth_words(n_verts)         // per-depth partition + cell + covered
+      + d * ir_depth_words(n_verts)         // per-depth cell + covered + scalars
+      + 4 * d                               // cur_trace, best_trace as uint64
       + uint64_t(ir_generator_cap(max_depth, max_generators)) * (n + 1)  // generators, row-major, and each one's fixed-prefix length
       + 64;                                 // alignment slack for the uint64 views
 }
@@ -297,14 +298,20 @@ HG_HD inline int ir_cmp_run(const uint64_t* a, uint32_t na, const uint64_t* b, u
 // -----------------------------------------------------------------------------------------
 // Occurrence CSR: per vertex, the (edge, position) pairs it appears at.
 // -----------------------------------------------------------------------------------------
-HG_HD inline void ir_build_occurrences(
+// Returns true iff every edge has arity 2 (enabling the O(n + occ) binary degree-key path in
+// ir_initial_partition without altering the partition order).
+HG_HD inline bool ir_build_occurrences(
     const uint8_t* ea, const uint32_t* eoff, const uint32_t* ev,
     uint32_t n_edges, uint32_t n_verts,
     uint32_t* occ_off, uint32_t* occ_edge, uint32_t* occ_pos, uint32_t* cursor)
 {
+    bool all_binary = true;
     for (uint32_t v = 0; v <= n_verts; ++v) occ_off[v] = 0;
-    for (uint32_t e = 0; e < n_edges; ++e)
-        for (uint8_t p = 0; p < ea[e]; ++p) occ_off[ev[eoff[e] + p] + 1u]++;
+    for (uint32_t e = 0; e < n_edges; ++e) {
+        const uint8_t a = ea[e];
+        if (a != 2u) all_binary = false;
+        for (uint8_t p = 0; p < a; ++p) occ_off[ev[eoff[e] + p] + 1u]++;
+    }
     for (uint32_t v = 0; v < n_verts; ++v) occ_off[v + 1] += occ_off[v];
     for (uint32_t v = 0; v < n_verts; ++v) cursor[v] = occ_off[v];
     for (uint32_t e = 0; e < n_edges; ++e)
@@ -313,6 +320,7 @@ HG_HD inline void ir_build_occurrences(
             occ_edge[w] = e;
             occ_pos[w]  = p;
         }
+    return all_binary;
 }
 
 // -----------------------------------------------------------------------------------------
@@ -491,19 +499,85 @@ template <class Par = IrSerial, bool Sym = false>
 HG_HD inline void ir_initial_partition(
     const uint8_t* ea, const uint32_t* occ_off, const uint32_t* occ_edge, const uint32_t* occ_pos,
     uint32_t n_verts, IrPartition& pi,
-    uint64_t* sig_buf, uint32_t* order, Par par = Par{})
+    uint64_t* sig_buf, uint32_t* order, Par par = Par{}, bool all_binary = false)
 {
     constexpr bool sym = Sym;
+    if (all_binary) {
+        // Every edge has arity 2: a vertex's sorted (arity, pos_class) multiset is determined by
+        // (out_deg, in_deg) (or total degree when sym == true), eliminating per-vertex isort_u64
+        // and multi-word ir_cmp_run while preserving the exact same lexicographic cell order.
+        par.fan(n_verts, [&](uint32_t v) {
+            const uint32_t s = occ_off[v], e = occ_off[v + 1];
+            if constexpr (sym) {
+                sig_buf[v] = uint64_t(e - s);
+            } else {
+                uint32_t out_d = 0;
+                for (uint32_t k = s; k < e; ++k) out_d += (occ_pos[k] == 0u);
+                const uint32_t in_d = (e - s) - out_d;
+                sig_buf[v] = (uint64_t(out_d) << 32) | uint64_t(in_d);
+            }
+            order[v] = v;
+        });
+        if (par.leader()) {
+            struct BinSigCmp {
+                const uint64_t* sig;
+                HG_HD int operator()(uint32_t a, uint32_t b) const {
+                    const uint64_t sa = sig[a], sb = sig[b];
+                    if (sa != sb) {
+                        if constexpr (sym) {
+                            return sa < sb ? -1 : 1;
+                        } else {
+                            const uint32_t oa = static_cast<uint32_t>(sa >> 32);
+                            const uint32_t ob = static_cast<uint32_t>(sb >> 32);
+                            const uint32_t ia = static_cast<uint32_t>(sa);
+                            const uint32_t ib = static_cast<uint32_t>(sb);
+                            if (oa != ob) return oa < ob ? (ia == 0u ? -1 : 1) : (ib == 0u ? 1 : -1);
+                            return ia < ib ? -1 : 1;
+                        }
+                    }
+                    return a < b ? -1 : (a > b ? 1 : 0);
+                }
+            };
+            ir_sort_idx(order, n_verts, BinSigCmp{sig_buf}, order + n_verts);
+            pi.n = n_verts;
+            pi.ncells = 0;
+            uint32_t w = 0;
+            for (uint32_t i = 0; i < n_verts;) {
+                const uint32_t start = w;
+                ++pi.ncells;
+                const uint64_t sa = sig_buf[order[i]];
+                uint32_t j = i;
+                while (j < n_verts && sig_buf[order[j]] == sa) {
+                    const uint32_t b = order[j];
+                    pi.lab[w] = b; pi.pos[b] = w; pi.cell_of[b] = start;
+                    ++w; ++j;
+                }
+                pi.clen_at[start] = w - start;
+                i = j;
+            }
+        }
+        par.sync();
+        pi.n = n_verts;
+        pi.ncells = par.bcast(pi.ncells);
+        return;
+    }
+
     // sig_buf holds every vertex's signature contiguously at occ_off[v]; (arity, position)
     // packs into one uint64 so the multiset sorts with a scalar comparison. Each vertex's run
     // is its own, so the iterations fan across the policy's lanes.
     par.fan(n_verts, [&](uint32_t v) {
         const uint32_t s = occ_off[v], len = occ_off[v + 1] - s;
+        uint64_t prev = 0;
+        bool sorted = true;
         for (uint32_t k = 0; k < len; ++k) {
             const uint32_t a = ea[occ_edge[s + k]];
-            sig_buf[s + k] = (uint64_t(a) << 32) | uint64_t(ir_pos_class(sym, a, occ_pos[s + k]));
+            const uint64_t key =
+                (uint64_t(a) << 32) | uint64_t(ir_pos_class(sym, a, occ_pos[s + k]));
+            sig_buf[s + k] = key;
+            if (key < prev) sorted = false;
+            prev = key;
         }
-        isort_u64(sig_buf + s, len);
+        if (!sorted) isort_u64(sig_buf + s, len);
         order[v] = v;
     });
 
@@ -561,7 +635,7 @@ HG_HD inline void ir_initial_partition(
 // splitter clears the entries it set. The caller zeroes them once per search
 // (ir_canonical_hash_of), so a search node costs its splitters' boundaries and not O(n + E).
 // -----------------------------------------------------------------------------------------
-template <class Par = IrSerial, bool Sym = false>
+template <class Par = IrSerial, bool Sym = false, bool TrackTrace = false>
 HG_HD inline void ir_refine(
     const uint8_t* ea, const uint32_t* eoff, const uint32_t* ev, uint32_t n_edges,
     const uint32_t* occ_off, const uint32_t* occ_edge,
@@ -569,11 +643,14 @@ HG_HD inline void ir_refine(
     uint64_t* worklist, uint32_t* inc_edges, uint32_t* edge_epoch,
     uint32_t* touched, uint32_t* on_touched, uint32_t* torder,   // torder holds 2n: order, then split staging
     uint32_t* sig_off, uint32_t* sig_cnt, uint32_t* gstart, uint64_t* sig_buf,
-    uint32_t seed0 = 0xFFFFFFFFu, uint32_t seed1 = 0xFFFFFFFFu, Par par = Par{})
+    uint32_t seed0 = 0xFFFFFFFFu, uint32_t seed1 = 0xFFFFFFFFu, Par par = Par{},
+    uint64_t* out_trace = nullptr)
 {
     constexpr bool sym = Sym;
+    (void)n_edges;
     const uint32_t n = pi.n;
     const uint32_t wl_words = ir_bitset_words(n);
+    uint64_t trace_hash = FNV_OFFSET;
     if (par.leader()) {
     for (uint32_t w = 0; w < wl_words; ++w) worklist[w] = 0;
     if (seed0 == 0xFFFFFFFFu) {
@@ -629,69 +706,214 @@ HG_HD inline void ir_refine(
         if (n_inc == 0) continue;
 
         // Per touched vertex, the multiset of keys over the S-incident edges it lies on.
-        // Counted first so each vertex's run is contiguous (leader), then filled and sorted
-        // by the lanes: a fill's order inside a vertex's run is normalised by its sort, and
-        // the run reservation is the policy's fetch_add. A vertex alone in its cell cannot
-        // split and is left out.
+        // A vertex alone in its cell cannot split and is omitted.
+        //
+        // Scalar fast path (max_sig_cnt == 1): when every touched vertex lies on at most one
+        // S-incident occurrence (the common case for singleton splitters and sparse neighborhoods),
+        // each vertex's single 64-bit key is stored directly at sig_buf[on_touched[u] - 1]
+        // (1-based slot in on_touched[u]), skipping sig_off prefix sums, per-vertex isort_u64,
+        // and multi-word ir_cmp_run indirection. For serial execution (!Par::kFans), the keys are
+        // computed during the discovery pass itself so a second edge scan is skipped completely.
         uint32_t n_touched = 0;
-        if (par.leader()) {
-            for (uint32_t i = 0; i < n_inc; ++i) {
-                const uint32_t e = inc_edges[i];
-                for (uint8_t p = 0; p < ea[e]; ++p) {
-                    const uint32_t u = ev[eoff[e] + p];
-                    if (!on_touched[u]) {
+        uint32_t max_sig_cnt = 0;
+        if constexpr (!Par::kFans) {
+            uint32_t ii = 0;
+            for (; ii < n_inc; ++ii) {
+                const uint32_t e = inc_edges[ii];
+                const uint32_t arity = ea[e];
+                const uint32_t base = eoff[e];
+                uint64_t spos = 0;
+                if (arity == 2u) {
+                    const uint32_t v0 = ev[base], v1 = ev[base + 1u];
+                    spos = uint64_t(pi.cell_of[v0] == S) | (uint64_t(pi.cell_of[v1] == S) << 1);
+                    if (sym && spos == 2u) spos = 1u;
+                } else {
+                    for (uint32_t q = 0; q < arity && q < IR_SPOS_BITS; ++q)
+                        if (pi.cell_of[ev[base + q]] == S) spos |= (uint64_t(1) << q);
+                    if (ir_sym_edge(sym, arity) && (spos & 3u) == 2u) spos ^= 3u;
+                }
+                for (uint32_t q = 0; q < arity; ++q) {
+                    const uint32_t u = ev[base + q];
+                    uint32_t slot = on_touched[u];
+                    if (!slot) {
                         if (pi.clen_at[pi.cell_of[u]] == 1u) continue;
-                        on_touched[u] = 1; touched[n_touched++] = u; sig_cnt[u] = 0;
+                        slot = ++n_touched;
+                        on_touched[u] = slot;
+                        touched[slot - 1u] = u;
+                        sig_cnt[u] = 1u;
+                        sig_buf[slot - 1u] =
+                            (uint64_t(arity & 0xFF) << 56) |
+                            (uint64_t(ir_pos_class(sym, arity, q) & 0xFF) << 48) | spos;
+                        if (max_sig_cnt == 0u) max_sig_cnt = 1u;
+                    } else {
+                        const uint32_t c = ++sig_cnt[u];
+                        if (c > max_sig_cnt) max_sig_cnt = c;
                     }
-                    sig_cnt[u]++;
+                }
+                if (max_sig_cnt > 1u) { ++ii; break; }
+            }
+            if (max_sig_cnt > 1u) {
+                for (; ii < n_inc; ++ii) {
+                    const uint32_t e = inc_edges[ii];
+                    const uint32_t arity = ea[e];
+                    const uint32_t base = eoff[e];
+                    for (uint32_t q = 0; q < arity; ++q) {
+                        const uint32_t u = ev[base + q];
+                        if (!on_touched[u]) {
+                            if (pi.clen_at[pi.cell_of[u]] == 1u) continue;
+                            on_touched[u] = ++n_touched;
+                            touched[n_touched - 1u] = u;
+                            sig_cnt[u] = 1u;
+                        } else {
+                            ++sig_cnt[u];
+                        }
+                    }
                 }
             }
-            uint32_t total = 0;
-            for (uint32_t i = 0; i < n_touched; ++i) {
-                const uint32_t u = touched[i];
-                sig_off[u] = total; total += sig_cnt[u]; sig_cnt[u] = 0;
+            if (n_touched == 0) {
+                for (uint32_t k = 0; k < n_inc; ++k) edge_epoch[inc_edges[k]] = 0;
+                continue;
+            }
+            if (max_sig_cnt > 1u) {
+                uint32_t total = 0;
+                for (uint32_t i = 0; i < n_touched; ++i) {
+                    const uint32_t u = touched[i];
+                    sig_off[u] = total; total += sig_cnt[u]; sig_cnt[u] = 0;
+                }
+                for (uint32_t i = 0; i < n_inc; ++i) {
+                    const uint32_t e = inc_edges[i];
+                    const uint32_t arity = ea[e];
+                    const uint32_t base = eoff[e];
+                    uint64_t spos = 0;
+                    if (arity == 2u) {
+                        const uint32_t v0 = ev[base], v1 = ev[base + 1u];
+                        spos = uint64_t(pi.cell_of[v0] == S) | (uint64_t(pi.cell_of[v1] == S) << 1);
+                        if (sym && spos == 2u) spos = 1u;
+                    } else {
+                        for (uint32_t q = 0; q < arity && q < IR_SPOS_BITS; ++q)
+                            if (pi.cell_of[ev[base + q]] == S) spos |= (uint64_t(1) << q);
+                        if (ir_sym_edge(sym, arity) && (spos & 3u) == 2u) spos ^= 3u;
+                    }
+                    for (uint32_t q = 0; q < arity; ++q) {
+                        const uint32_t u = ev[base + q];
+                        if (!on_touched[u]) continue;
+                        const uint32_t w2 = sig_cnt[u]++;
+                        sig_buf[sig_off[u] + w2] =
+                            (uint64_t(arity & 0xFF) << 56) |
+                            (uint64_t(ir_pos_class(sym, arity, q) & 0xFF) << 48) | spos;
+                    }
+                }
+                for (uint32_t i = 0; i < n_touched; ++i) {
+                    const uint32_t u = touched[i];
+                    if (sig_cnt[u] > 1u) isort_u64(sig_buf + sig_off[u], sig_cnt[u]);
+                }
+            }
+        } else {
+            if (par.leader()) {
+                for (uint32_t i = 0; i < n_inc; ++i) {
+                    const uint32_t e = inc_edges[i];
+                    for (uint8_t p = 0; p < ea[e]; ++p) {
+                        const uint32_t u = ev[eoff[e] + p];
+                        if (!on_touched[u]) {
+                            if (pi.clen_at[pi.cell_of[u]] == 1u) continue;
+                            on_touched[u] = ++n_touched;
+                            touched[n_touched - 1u] = u;
+                            sig_cnt[u] = 0;
+                        }
+                        const uint32_t c = ++sig_cnt[u];
+                        if (c > max_sig_cnt) max_sig_cnt = c;
+                    }
+                }
+                if (max_sig_cnt > 1u) {
+                    uint32_t total = 0;
+                    for (uint32_t i = 0; i < n_touched; ++i) {
+                        const uint32_t u = touched[i];
+                        sig_off[u] = total; total += sig_cnt[u]; sig_cnt[u] = 0;
+                    }
+                }
+            }
+            n_touched = par.bcast(n_touched);
+            max_sig_cnt = par.bcast(max_sig_cnt);
+            if (n_touched == 0) {
+                if (par.leader()) {
+                    for (uint32_t k = 0; k < n_inc; ++k) edge_epoch[inc_edges[k]] = 0;
+                }
+                par.sync();
+                continue;
+            }
+            par.sync();
+            if (max_sig_cnt == 1u) {
+                par.fan(n_inc, [&](uint32_t i) {
+                    const uint32_t e = inc_edges[i];
+                    const uint32_t arity = ea[e];
+                    uint64_t spos = 0;
+                    for (uint32_t q = 0; q < arity && q < IR_SPOS_BITS; ++q)
+                        if (pi.cell_of[ev[eoff[e] + q]] == S) spos |= (uint64_t(1) << q);
+                    if (ir_sym_edge(sym, arity) && (spos & 3u) == 2u) spos ^= 3u;
+                    for (uint32_t q = 0; q < arity; ++q) {
+                        const uint32_t u = ev[eoff[e] + q];
+                        const uint32_t slot = on_touched[u];
+                        if (!slot) continue;
+                        sig_buf[slot - 1u] =
+                            (uint64_t(arity & 0xFF) << 56) |
+                            (uint64_t(ir_pos_class(sym, arity, q) & 0xFF) << 48) | spos;
+                    }
+                });
+            } else {
+                par.fan(n_inc, [&](uint32_t i) {
+                    const uint32_t e = inc_edges[i];
+                    const uint32_t arity = ea[e];
+                    uint64_t spos = 0;
+                    for (uint32_t q = 0; q < arity && q < IR_SPOS_BITS; ++q)
+                        if (pi.cell_of[ev[eoff[e] + q]] == S) spos |= (uint64_t(1) << q);
+                    if (ir_sym_edge(sym, arity) && (spos & 3u) == 2u) spos ^= 3u;
+                    for (uint32_t q = 0; q < arity; ++q) {
+                        const uint32_t u = ev[eoff[e] + q];
+                        if (!on_touched[u]) continue;
+                        const uint32_t w2 = par.fetch_add(sig_cnt + u, 1u);
+                        sig_buf[sig_off[u] + w2] =
+                            (uint64_t(arity & 0xFF) << 56) |
+                            (uint64_t(ir_pos_class(sym, arity, q) & 0xFF) << 48) | spos;
+                    }
+                });
+                par.fan(n_touched, [&](uint32_t i) {
+                    const uint32_t u = touched[i];
+                    if (sig_cnt[u] > 1u) isort_u64(sig_buf + sig_off[u], sig_cnt[u]);
+                });
             }
         }
-        n_touched = par.bcast(n_touched);
-        par.sync();
-        par.fan(n_inc, [&](uint32_t i) {
-            const uint32_t e = inc_edges[i];
-            const uint32_t arity = ea[e];
-            uint64_t spos = 0;
-            for (uint32_t q = 0; q < arity && q < IR_SPOS_BITS; ++q)
-                if (pi.cell_of[ev[eoff[e] + q]] == S) spos |= (uint64_t(1) << q);
-            // Interchangeable positions: how many of the two are in S, as 0, 1 or 3. The members
-            // of one cell are all in S or all outside it, so the count loses nothing.
-            if (ir_sym_edge(sym, arity) && (spos & 3u) == 2u) spos ^= 3u;
-            for (uint32_t q = 0; q < arity; ++q) {
-                const uint32_t u = ev[eoff[e] + q];
-                if (!on_touched[u]) continue;
-                const uint32_t w2 = par.fetch_add(sig_cnt + u, 1u);
-                sig_buf[sig_off[u] + w2] = (uint64_t(arity & 0xFF) << 56) |
-                                           (uint64_t(ir_pos_class(sym, arity, q) & 0xFF) << 48) |
-                                           spos;
-            }
-        });
-        par.fan(n_touched, [&](uint32_t i) {
-            const uint32_t u = touched[i];
-            isort_u64(sig_buf + sig_off[u], sig_cnt[u]);
-        });
 
         // Order touched vertices by (cell id, signature); both keys are structural. Ties are
         // vertices of one cell with equal signatures, which land in the same group -- their
         // relative order is not read. Ordering and the splits mutate the partition: leader.
         if (par.leader()) {
         for (uint32_t i = 0; i < n_touched; ++i) torder[i] = touched[i];
-        struct TouchedCmp {
-            const uint32_t* cell_of; const uint64_t* sig;
-            const uint32_t* off; const uint32_t* cnt;
-            HG_HD int operator()(uint32_t a, uint32_t b) const {
-                if (cell_of[a] != cell_of[b]) return cell_of[a] < cell_of[b] ? -1 : 1;
-                return ir_cmp_run(sig + off[a], cnt[a], sig + off[b], cnt[b]);
+        if (n_touched > 1u) {
+            if (max_sig_cnt == 1u) {
+                struct ScalarCmp {
+                    const uint32_t* cell_of; const uint64_t* sig; const uint32_t* on_touched;
+                    HG_HD int operator()(uint32_t a, uint32_t b) const {
+                        if (cell_of[a] != cell_of[b]) return cell_of[a] < cell_of[b] ? -1 : 1;
+                        const uint64_t sa = sig[on_touched[a] - 1u];
+                        const uint64_t sb = sig[on_touched[b] - 1u];
+                        return sa < sb ? -1 : (sa > sb ? 1 : 0);
+                    }
+                };
+                ir_sort_idx(torder, n_touched, ScalarCmp{pi.cell_of, sig_buf, on_touched},
+                            torder + n);
+            } else {
+                struct TouchedCmp {
+                    const uint32_t* cell_of; const uint64_t* sig;
+                    const uint32_t* off; const uint32_t* cnt;
+                    HG_HD int operator()(uint32_t a, uint32_t b) const {
+                        if (cell_of[a] != cell_of[b]) return cell_of[a] < cell_of[b] ? -1 : 1;
+                        return ir_cmp_run(sig + off[a], cnt[a], sig + off[b], cnt[b]);
+                    }
+                };
+                ir_sort_idx(torder, n_touched, TouchedCmp{pi.cell_of, sig_buf, sig_off, sig_cnt},
+                            torder + n);
             }
-        };
-        ir_sort_idx(torder, n_touched, TouchedCmp{pi.cell_of, sig_buf, sig_off, sig_cnt},
-                    torder + n);
+        }
 
         // Each cell's touched vertices are now a contiguous run of torder; split that cell.
         uint32_t i = 0;
@@ -707,16 +929,35 @@ HG_HD inline void ir_refine(
             // so one scan records where each group starts and everything below reads gstart
             // instead of re-comparing the runs.
             uint32_t groups = 0;
-            for (uint32_t k = i; k < j;) {
-                gstart[groups++] = k;
-                uint32_t m = k + 1;
-                while (m < j && ir_cmp_run(sig_buf + sig_off[torder[m]], sig_cnt[torder[m]],
-                                           sig_buf + sig_off[torder[k]], sig_cnt[torder[k]]) == 0) ++m;
-                k = m;
+            if (max_sig_cnt == 1u) {
+                for (uint32_t k = i; k < j;) {
+                    gstart[groups++] = k;
+                    const uint64_t sk = sig_buf[on_touched[torder[k]] - 1u];
+                    uint32_t m = k + 1;
+                    while (m < j && sig_buf[on_touched[torder[m]] - 1u] == sk) ++m;
+                    k = m;
+                }
+            } else {
+                for (uint32_t k = i; k < j;) {
+                    gstart[groups++] = k;
+                    uint32_t m = k + 1;
+                    while (m < j && ir_cmp_run(sig_buf + sig_off[torder[m]], sig_cnt[torder[m]],
+                                               sig_buf + sig_off[torder[k]], sig_cnt[torder[k]]) == 0) ++m;
+                    k = m;
+                }
             }
             gstart[groups] = j;
 
             if (groups + (leftover > 0 ? 1u : 0u) > 1) {
+                if constexpr (TrackTrace) {
+                    // Mix only isomorphism-equivariant refinement invariants (splitter start,
+                    // target cell start, leftover length, group count, and piece lengths).
+                    trace_hash = fnv_hash(trace_hash, (uint64_t(S) << 32) | uint64_t(C));
+                    trace_hash = fnv_hash(trace_hash, (uint64_t(leftover) << 32) | uint64_t(groups));
+                    for (uint32_t g = 0; g < groups; ++g) {
+                        trace_hash = fnv_hash(trace_hash, gstart[g + 1] - gstart[g]);
+                    }
+                }
                 // Rearrange C's run of lab as [leftover..., group0..., group1..., ...] in
                 // O(adjacent), not O(|C|): a touched vertex in the head [cs, cs + leftover)
                 // swaps with an untouched one in the tail, and the tail is then written in
@@ -789,6 +1030,12 @@ HG_HD inline void ir_refine(
     }
     par.sync();
     pi.ncells = par.bcast(pi.ncells);
+    if constexpr (TrackTrace) {
+        if (par.leader()) trace_hash = fnv_hash(trace_hash, pi.ncells);
+        if (out_trace) *out_trace = par.bcast64(trace_hash);
+    } else {
+        (void)out_trace;
+    }
 }
 
 // -----------------------------------------------------------------------------------------
@@ -818,13 +1065,23 @@ HG_HD HG_INLINE void ir_build_form(
     for (uint32_t e = 0; e < n_edges; ++e) {
         order[e] = e;
         const uint32_t la = ea[e];
-        for (uint32_t k = 0; k < la; ++k) rel[eoff[e] + k] = labeling[ev[eoff[e] + k]];
-        if (ir_sym_edge(sym, la) && rel[eoff[e]] > rel[eoff[e] + 1]) {
-            const uint32_t t = rel[eoff[e]];
-            rel[eoff[e]] = rel[eoff[e] + 1];
-            rel[eoff[e] + 1] = t;
+        const uint32_t base = eoff[e];
+        if (la == 2u) {
+            uint32_t l0 = labeling[ev[base]];
+            uint32_t l1 = labeling[ev[base + 1u]];
+            if (sym && l0 > l1) { const uint32_t t = l0; l0 = l1; l1 = t; }
+            rel[base] = l0;
+            rel[base + 1u] = l1;
+            keys[e] = (uint64_t(l0 + 1u) << 32) | uint64_t(l1 + 1u);
+        } else {
+            for (uint32_t k = 0; k < la; ++k) rel[base + k] = labeling[ev[base + k]];
+            if (ir_sym_edge(sym, la) && rel[base] > rel[base + 1u]) {
+                const uint32_t t = rel[base];
+                rel[base] = rel[base + 1u];
+                rel[base + 1u] = t;
+            }
+            keys[e] = (uint64_t(rel[base] + 1u) << 32) | (la > 1 ? rel[base + 1u] + 1u : 0u);
         }
-        keys[e] = (uint64_t(rel[eoff[e]] + 1u) << 32) | (la > 1 ? rel[eoff[e] + 1] + 1u : 0u);
     }
     struct EdgeCmp {
         const uint8_t* ea; const uint32_t* eoff; const uint32_t* rel; const uint64_t* keys;
@@ -1033,6 +1290,7 @@ HG_HD inline IrResult ir_canonical_hash_of(
     uint32_t* gstart    = sc.u32(n + 1);
     uint32_t* path      = sc.u32(n);
     uint32_t* first_path = sc.u32(n);
+    uint32_t* best_path  = sc.u32(n);
     uint32_t* p_lab      = sc.u32(n);
     uint32_t* p_pos      = sc.u32(n);
     uint32_t* p_cell_of  = sc.u32(n);
@@ -1056,14 +1314,14 @@ HG_HD inline IrResult ir_canonical_hash_of(
     // consults the generators with gen_fix >= d without re-walking the path for each.
     uint32_t* gen_fix   = sc.u32(gen_cap);
     uint32_t* depths    = sc.u32(uint64_t(max_depth) * ir_depth_words(n));
+    uint64_t* cur_trace = sc.u64(max_depth);
+    uint64_t* best_trace= sc.u64(max_depth);
     uint64_t* worklist  = sc.u64(ir_bitset_words(n));
     // Refinement's signatures, and at a leaf ir_build_form's keys and relabeled tuples.
     uint64_t* sig_buf   = sc.u64(total_occ + n_edges);
 
-    // Per-depth block: five partition arrays, the sorted target cell, its covered flags, and
-    // the frame scalars.
-    // Per depth: only the node's own working set -- its target cell copy and covered flags,
-    // plus the scalars. The PARTITION is one in-place instance, unwound through the trail.
+    // Per-depth block: the node's target cell copy, covered flags, and frame scalars.
+    // The PARTITION is one in-place instance, unwound through the trail.
     auto block = [&](uint32_t d) -> uint32_t* { return depths + uint64_t(d) * ir_depth_words(n); };
     auto cell_buf  = [&](uint32_t d) -> uint32_t* { return block(d); };
     auto covered   = [&](uint32_t d) -> uint32_t* { return block(d) + n; };
@@ -1074,27 +1332,34 @@ HG_HD inline IrResult ir_canonical_hash_of(
     // 0 while cell_buf(d) holds only the node's first choice (the smallest target vertex);
     // 1 once it holds the whole target cell in ascending order.
     auto sorted_of = [&](uint32_t d) -> uint32_t& { return block(d)[2 * n + 4]; };
+    // 0 while cur_trace[0..d-1] equals best_trace[0..d-1]; 1 once an ancestor beat best_trace.
+    auto trace_better_at = [&](uint32_t d) -> uint32_t& { return block(d)[2 * n + 5]; };
     struct AscCmp {
         HG_HD int operator()(uint32_t a, uint32_t b) const { return a < b ? -1 : (a > b ? 1 : 0); }
     };
 
+    uint32_t all_bin = 0;
     if (par.leader())
-        ir_build_occurrences(ea, eoff, ev, n_edges, n, occ_off, occ_edge, occ_pos, cursor);
+        all_bin = ir_build_occurrences(ea, eoff, ev, n_edges, n, occ_off, occ_edge, occ_pos, cursor)
+                      ? 1u : 0u;
     // ir_refine's stamps, zero on entry to every refinement and left zero by each.
     par.fan(n_edges, [&](uint32_t e) { edge_epoch[e] = 0; });
     par.fan(n, [&](uint32_t v) { on_touched[v] = 0; });
     par.sync();
+    all_bin = par.bcast(all_bin);
 
     IrPartition pi;
     pi.lab = p_lab; pi.pos = p_pos; pi.cell_of = p_cell_of; pi.clen_at = p_clen_at;
     pi.ncells = 0; pi.n = n;
     IrTrail tr;
     tr.e = p_trail; tr.count = 0;
-    ir_initial_partition<Par, Sym>(ea, occ_off, occ_edge, occ_pos, n, pi, sig_buf, torder, par);
+    ir_initial_partition<Par, Sym>(ea, occ_off, occ_edge, occ_pos, n, pi, sig_buf, torder, par,
+                                   all_bin != 0u);
     // Root splits carry tag 0: no undo reaches below the root.
-    ir_refine<Par, Sym>(ea, eoff, ev, n_edges, occ_off, occ_edge, pi, tr, 0u,
-                        worklist, inc_edges, edge_epoch, touched, on_touched, torder,
-                        sig_off, sig_cnt, gstart, sig_buf, 0xFFFFFFFFu, 0xFFFFFFFFu, par);
+    if (!pi.is_discrete())
+        ir_refine<Par, Sym>(ea, eoff, ev, n_edges, occ_off, occ_edge, pi, tr, 0u,
+                            worklist, inc_edges, edge_epoch, touched, on_touched, torder,
+                            sig_off, sig_cnt, gstart, sig_buf, 0xFFFFFFFFu, 0xFFFFFFFFu, par);
 
     uint32_t n_gens = 0;
     // Set when an automorphism was found and the table was already full. Only consulted when
@@ -1102,6 +1367,7 @@ HG_HD inline IrResult ir_canonical_hash_of(
     bool gens_truncated = false;
     bool has_best = false, has_first = false;
     uint32_t first_depth = 0;
+    uint32_t best_depth = 0;
     // AUTOMORPHISM BACKJUMP (the pruning rule every individualization-refinement
     // implementation carries): a leaf whose form equals the FIRST leaf's exhibits a group
     // element mapping this branch into the first branch. Every node still pending BELOW the
@@ -1114,20 +1380,64 @@ HG_HD inline IrResult ir_canonical_hash_of(
     // exists either way. 0xFFFFFFFFu = none pending.
     uint32_t backjump_to = 0xFFFFFFFFu;
 
+    auto record_automorphism = [&](const uint32_t* ref_lab, const uint32_t* ref_path,
+                                   uint32_t ref_depth, uint32_t depth) {
+        uint32_t fb = 0;
+        const uint32_t common = depth < ref_depth ? depth : ref_depth;
+        while (fb < common && path[fb] == ref_path[fb]) ++fb;
+        if (fb < backjump_to) backjump_to = fb;
+        if (n_gens >= gen_cap) {
+            gens_truncated = true;
+            return;
+        }
+        for (uint32_t vi = 0; vi < n; ++vi) inv[labeling[vi]] = vi;
+        uint32_t* g = gens + uint64_t(n_gens) * n;
+        bool identity = true;
+        for (uint32_t u = 0; u < n; ++u) {
+            g[u] = inv[ref_lab[u]];
+            if (g[u] != u) identity = false;
+        }
+        if (!identity) {
+            uint32_t k = 0;
+            while (k < depth && g[path[k]] == path[k]) ++k;
+            gen_fix[n_gens++] = k;
+        }
+    };
+
     // A discrete partition names every vertex: the label of a vertex is the id of its
     // singleton cell, and refinement leaves ids contiguous from zero.
+    // Canonical leaves are ordered lexicographically by (refinement trace prefix, depth, form),
+    // which is a complete isomorphism invariant and allows mid-tree pruning on trace mismatch.
     auto leaf = [&](const IrPartition& p, uint32_t depth) {
         if (out_work) ++out_work->leaves;
         for (uint32_t v = 0; v < n; ++v) labeling[v] = p.cell_of[v];
         ir_build_form<Sym>(ea, eoff, ev, n_edges, labeling, cur_form, form_order, inc_edges,
                            sig_buf);
-        if (!has_best || ir_cmp_form(cur_form, best_form, form_words) < 0) {
+        const uint32_t better_trace = depth > 0u ? trace_better_at(depth) : 0u;
+        bool beats_best = false;
+        bool equals_best = false;
+        if (!has_best || better_trace != 0u || depth < best_depth) {
+            beats_best = true;
+        } else if (depth == best_depth) {
+            const int cmp = ir_cmp_form(cur_form, best_form, form_words);
+            if (cmp < 0) beats_best = true;
+            else if (cmp == 0) equals_best = true;
+        }
+        if (beats_best) {
             for (uint32_t i = 0; i < form_words; ++i) best_form[i] = cur_form[i];
-            // The winning leaf's edge order IS the canonical rank assignment, and the winner
-            // is not necessarily the last leaf visited, so it is captured here.
             for (uint32_t i = 0; i < n_edges; ++i) best_order[i] = form_order[i];
             for (uint32_t v = 0; v < n; ++v) best_lab[v] = labeling[v];
+            for (uint32_t k = 0; k < depth; ++k) {
+                best_path[k] = path[k];
+                best_trace[k] = cur_trace[k];
+            }
+            best_depth = depth;
             has_best = true;
+            if (depth > 0u) {
+                for (uint32_t k = 0; k <= depth; ++k) trace_better_at(k) = 0u;
+            }
+        } else if (equals_best) {
+            record_automorphism(best_lab, best_path, best_depth, depth);
         }
         if (!has_first) {
             for (uint32_t i = 0; i < form_words; ++i) first_form[i] = cur_form[i];
@@ -1135,30 +1445,9 @@ HG_HD inline IrResult ir_canonical_hash_of(
             for (uint32_t k = 0; k < depth; ++k) first_path[k] = path[k];
             first_depth = depth;
             has_first = true;
-        } else if (ir_cmp_form(cur_form, first_form, form_words) == 0) {
-            uint32_t fb = 0;
-            const uint32_t common = depth < first_depth ? depth : first_depth;
-            while (fb < common && path[fb] == first_path[fb]) ++fb;
-            if (fb < backjump_to) backjump_to = fb;
-            // sigma maps this leaf's naming back to the first's: an automorphism. Recording it
-            // needs a free row; without one the automorphism is REAL but unrecorded, which is
-            // what gens_truncated exists to report.
-            if (n_gens >= gen_cap) {
-                gens_truncated = true;
-            } else {
-                for (uint32_t vi = 0; vi < n; ++vi) inv[labeling[vi]] = vi;
-                uint32_t* g = gens + uint64_t(n_gens) * n;
-                bool identity = true;
-                for (uint32_t u = 0; u < n; ++u) {
-                    g[u] = inv[first_lab[u]];
-                    if (g[u] != u) identity = false;
-                }
-                if (!identity) {
-                    uint32_t k = 0;
-                    while (k < depth && g[path[k]] == path[k]) ++k;
-                    gen_fix[n_gens++] = k;
-                }
-            }
+        } else if (!beats_best && !equals_best &&
+                   ir_cmp_form(cur_form, first_form, form_words) == 0) {
+            record_automorphism(first_lab, first_path, first_depth, depth);
         }
     };
 
@@ -1336,6 +1625,8 @@ HG_HD inline IrResult ir_canonical_hash_of(
 
     // Past the discrete fast path above, so this state pays for a search.
     if (out_work && par.leader()) out_work->searched = 1;
+    if (par.leader()) trace_better_at(0) = 0u;
+    par.sync();
 
     uint32_t d = 0;
     bool returning = false;
@@ -1471,14 +1762,44 @@ HG_HD inline IrResult ir_canonical_hash_of(
             }
             if (par.bcast(shared)) seed1 = target_of(d) + 1;
         }
-        ir_refine<Par, Sym>(ea, eoff, ev, n_edges, occ_off, occ_edge, pi, tr, d + 1,
-                            worklist, inc_edges, edge_epoch, touched, on_touched, torder,
-                            sig_off, sig_cnt, gstart, sig_buf, target_of(d), seed1, par);
-        ++d;
+        uint64_t step_trace = 0;
+        ir_refine<Par, Sym, true>(ea, eoff, ev, n_edges, occ_off, occ_edge, pi, tr, d + 1,
+                                  worklist, inc_edges, edge_epoch, touched, on_touched, torder,
+                                  sig_off, sig_cnt, gstart, sig_buf, target_of(d), seed1, par,
+                                  &step_trace);
         if (out_work && par.leader()) {
             ++out_work->nodes;
-            if (d > out_work->max_depth) out_work->max_depth = d;
+            if (d + 1u > out_work->max_depth) out_work->max_depth = d + 1u;
         }
+        uint32_t next_cmp = 0u;
+        if (par.leader()) {
+            cur_trace[d] = step_trace;
+            const uint32_t parent_better = trace_better_at(d);
+            if (!has_best || parent_better != 0u) {
+                next_cmp = parent_better;
+            } else if (d >= best_depth) {
+                next_cmp = 2u;
+            } else if (step_trace > best_trace[d]) {
+                next_cmp = 2u;
+            } else if (step_trace < best_trace[d]) {
+                next_cmp = 1u;
+            } else {
+                const bool disc = pi.is_discrete();
+                if (disc && d + 1u < best_depth) next_cmp = 1u;
+                else if (!disc && d + 1u == best_depth) next_cmp = 2u;
+                else next_cmp = 0u;
+            }
+        }
+        next_cmp = par.bcast(next_cmp);
+        if (next_cmp == 2u) {
+            // Equivariant trace prefix lost against the best leaf seen so far: unwind this
+            // individualization via the standard returning path (which also marks v's orbit
+            // covered under path-fixing generators) without descending or building a leaf form.
+            returning = true;
+            continue;
+        }
+        if (par.leader()) trace_better_at(d + 1u) = next_cmp;
+        ++d;
     }
 
     // The leader alone explored the leaves' records; its verdict crosses to every lane so
