@@ -41,6 +41,7 @@ quick:
 arxiv: $(MAIN).pdf
 	mkdir -p arxiv-submission
 	cp $(MAIN).tex arxiv-submission/
+	cp $(MAIN).bbl arxiv-submission/
 	cp references.bib arxiv-submission/
 	cp -r figures arxiv-submission/ 2>/dev/null || true
 	# tables/ is not optional: main.tex \input's every fragment in it, so a submission
@@ -51,6 +52,7 @@ arxiv: $(MAIN).pdf
 	mkdir -p arxiv-submission/sections
 	cp sections/*.tex arxiv-submission/sections/
 	cd arxiv-submission && $(LATEX) -interaction=nonstopmode $(MAIN) >/dev/null 2>&1 \
+		&& $(LATEX) -interaction=nonstopmode $(MAIN) >/dev/null 2>&1 \
 		|| { echo "error: the submission tree does not compile on its own"; exit 1; }
 	rm -f arxiv-submission/*.aux arxiv-submission/*.log arxiv-submission/*.out
 	tar -czf arxiv-submission.tar.gz arxiv-submission/

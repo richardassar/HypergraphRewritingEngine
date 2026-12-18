@@ -172,7 +172,12 @@ that another schedule keeps.
 
 Termination is detected without a barrier: a depth is complete when it has no live work and the
 depth below it is complete. This suffices because a task at depth $d$ only creates work at depths
-above $d$, so once depth $d-1$ is complete nothing new can arrive at $d$.
+above $d$, so once depth $d-1$ is complete nothing new can arrive at $d$. On the host, the
+work-stealing scheduler tracks quiescence via distributed per-worker counters rather than a central
+completion atomic, places workers to fill each L3 cache domain before spilling to the next, and
+batches cross-domain steals to amortize inter-domain cache transfers. Under full capture without
+quotient reconstruction, causal and branchial registration takes a direct fast path that bypasses
+quotient-frame bookkeeping.
 
 \subsection{Transitive Reduction of the Causal Graph}
 \label{sec:tr}

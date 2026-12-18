@@ -4,7 +4,10 @@
 Multiway evolution is an irregular workload for a GPU. The frontier's width depends on the data
 and is not known until the step that produces it, and every new state must be canonicalized before
 it can be compared with others, by the same IR code the host runs, whose control flow depends on
-the data. The kernel spreads IR's loops across the lanes of a warp where the loops allow it. A
+the data. The kernel executes single-record canonicalizations across the lanes of a warp and packs batches of
+up to 32 records one per lane in two waves: Wave~1 runs depth-1-only IR inside each lane's slice of
+the block's scratch region with zero overflow-pool spill, and Wave~2 completes any non-discrete
+states over the full region via parallel serial sub-waves or warp-wide execution. A
 kernel launch per step would put a host round trip between every stage, so the engine runs one
 resident kernel that keeps the frontier on the device for the whole evolution.
 Appendix~\ref{app:gpu-impl} specifies the device canonicalization, matching, work queues,
@@ -42,6 +45,11 @@ result with a warning if it still overflows (Section~\ref{sec:capacity}).
 \emph{Canonicalizer scratch cannot be sized from a batch.} The resident kernel has no batch: states
 arrive continuously and the largest is not known until the run ends. Scratch pre-sized from a
 configured maximum, with a coarser hash above it, would let two non-isomorphic states share a key
-whenever one was too large to canonicalize exactly. Instead each state takes scratch from a
-device-side arena, sized from its own vertex, edge and occurrence counts. Exhausting the arena is a
-capacity overflow, handled as above; the exact path never falls back to a coarser identity.
+whenever one was too large to canonicalize exactly. Instead each state sizes its scratch from its own vertex, edge and occurrence counts, starting with
+a compact depth-1 slot inside the block's pre-allocated region and escalating to deeper
+individualization rungs or the device-side overflow arena only when needed, with $\BigO(\text{occ})$
+hashed vertex renumbering. During quotient expansion capture, each warp resolves the class frame
+once on lane~0 and broadcasts it across the warp, passing known child CSR slots directly. When a
+caller requests only scalar counts and no overflow warnings occur, host readback skips the event
+pool transfer. Exhausting the arena is a capacity overflow, handled as above; the exact path never
+falls back to a coarser identity.

@@ -1,7 +1,7 @@
 \section{State and Event Identity}
 \label{sec:canonicalization}
 
-Deduplication decides how large the explored set is: without it, every path to a state adds a separate vertex, and the number of paths grows super-exponentially when rewrites add edges. Two states are the same node when their hypergraphs are isomorphic, with vertex relabeling allowed and within-edge order and edge multiplicity preserved. The exact mode computes an individualization--refinement (IR) canonical form for every state and deduplicates by a 64-bit hash of that form, which two isomorphic states always share; two non-isomorphic states share it only through a hash collision, which the engine does not check for.
+Deduplication decides how large the explored set is: without it, every path to a state adds a separate vertex, and the number of paths grows super-exponentially when rewrites add edges. Two states are the same node when their hypergraphs are isomorphic, with vertex relabeling allowed and within-edge order and edge multiplicity preserved. The exact mode computes an individualization--refinement (IR) canonical form for every state and claims its identity in a concurrent map keyed by a 64-bit hash of that form, verifying full canonical-form equality on a hash hit and probing to a fresh key on any collision.
 
 \subsection{Individualization--Refinement}
 \label{sec:ir}
@@ -12,7 +12,7 @@ The canonical form is computed by McKay-style individualization--refinement~\cit
 A canonicalization $\canon$ maps each hypergraph to a labeled representative such that $\canon(\hypergraph_1) = \canon(\hypergraph_2)$ iff $\hypergraph_1 \cong \hypergraph_2$.
 \end{definition}
 
-IR refines a vertex coloring until it is stable. If a cell with more than one vertex remains, it \emph{individualizes} one of its vertices (gives it a unique color) and recurses, which produces a search tree of refinements. Automorphisms found during the search prune symmetric branches, and the lexicographically extremal leaf defines the canonical labeling.
+IR refines a vertex coloring until it is stable, using an $\BigO(n + \text{occ})$ initial degree partition on binary hypergraphs, single-pass scalar-key refinement, and $\BigO(\text{occ})$ hashed encounter-order vertex renumbering. If a cell with more than one vertex remains, it \emph{individualizes} one of its vertices (gives it a unique color) and recurses, which produces a search tree of refinements. Automorphisms found during the search prune symmetric branches, Traces-style equivariant trace invariants prune non-extremal branches prior to leaf completion, and the lexicographically extremal leaf defines the canonical labeling.
 
 \begin{remark}[Complexity]
 Like nauty, IR is exponential in the worst case and polynomial in the state size on states without large automorphism groups. The worst case occurs on highly symmetric states, where the exact mode's cost is concentrated. Proposition~\ref{prop:wlceiling} bounds what a cheaper filter in front of IR can save.

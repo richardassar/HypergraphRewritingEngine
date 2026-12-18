@@ -14,7 +14,11 @@ For example, edge $(3, 3, 7)$ has signature $(0, 0, 1)$. A pattern edge can matc
 if their signatures are compatible. For a pattern signature with $d$ distinct variables, the number
 of compatible data signatures is the Bell number $B_d$~\cite{rota1964number}: $1, 2, 5, 15, 52$ for
 $d = 1, \ldots, 5$. The host tests each candidate's signature against the pattern's directly; the
-device precomputes the compatible set for each pattern edge (Appendix~\ref{app:gpu-impl}).
+device precomputes the compatible set for each pattern edge (Appendix~\ref{app:gpu-impl}). Rules may
+additionally specify per-edge type tags (\textsc{EdgeTags}), rule-automorphism symmetry breaking
+(\textsc{SymmetryBreaking}, which eliminates redundant matches of symmetric left-hand sides via
+canonical vertex-order inequalities), and injective vertex binding (\textsc{InjectiveVertices},
+which requires distinct pattern variables to bind to distinct data vertices).
 
 \subsection{Candidate Edges by Ancestry}
 \label{sec:vertex-index}

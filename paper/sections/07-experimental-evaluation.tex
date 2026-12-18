@@ -22,7 +22,7 @@ change the result? (Tables~\ref{tab:t9-ablation}, \ref{tab:t6-quotient}, \ref{ta
 \subsection{Experimental Setup}
 
 \begin{description}
-\item[Hardware:] Intel i9-14900K (8 performance cores with SMT and 16 efficiency cores, 32 threads, one L3), 31\,GB RAM, NVIDIA RTX 4090 (24\,GB, compute capability 8.9), under WSL2. Workers are placed in the engine's default order, read from the cache topology at start-up. The left-hand-side sweep (Figures~\ref{fig:lhs-scaling} and~\ref{fig:shape-space}, Table~\ref{tab:t14-shape-space}), the occupancy table (Table~\ref{tab:device-occupancy}) and the hardware-counter measurements of Section~\ref{sec:memory-scaling} were taken on an AMD EPYC 9174F (16 cores, 32 threads, eight L3 domains), 503\,GB RAM, with the same GPU model, on bare metal.
+\item[Hardware:] Intel i9-14900K (8 performance cores with SMT and 16 efficiency cores, 32 threads, one L3), 35\,GB RAM, NVIDIA RTX 4090 (24\,GB, compute capability 8.9), under WSL2. Workers are placed in the engine's default order, read from the cache topology at start-up. The cross-domain L3 hardware-counter study of Section~\ref{sec:memory-scaling} was taken on an AMD EPYC 9174F (16 cores, 32 threads, eight L3 domains), 503\,GB RAM, on bare metal.
 \item[Software:] Linux 6.18 (WSL2), GCC 15.2 with C++20, CUDA 13.3, Wolfram Language 14.3.
 \item[Workloads:] A corpus of 17 workloads covering rule types (single and multiple rules; productive, idempotent, reductive and mixed-arity rules; several initial-state shapes), and deeper runs of the canonical Wolfram rule $\{\{x,y,z\}\} \to \{\{x,y,w\},\{y,z,w\}\}$ for the scaling and GPU measurements.
 \item[Methodology:] Wall times are medians over repeated runs on an otherwise idle machine, and the two arms of any comparison are measured in the same session, because run-to-run variation on this machine exceeds many of the effects reported. Counts, instruction counts and \texttt{getrusage} figures are deterministic and come from a single run. The left-hand-side sweep of Figure~\ref{fig:lhs-scaling} reports the \emph{minimum} of its repeats, because interference from other load can only slow a run, and it starts a timed run only when the machine is idle.
@@ -504,8 +504,8 @@ device, by depth on the same rule and initial state.}
 \subsection{Device Saturation}
 The resident kernel is launched with a fixed number of blocks per streaming multiprocessor, so that
 number is a tuning parameter. On the Wolfram rule at depth eight, wall time falls as blocks are
-added until four per SM; eight per SM, the default, is $1.1\%$ slower than four, and sixteen
-$4.9\%$ slower (Table~\ref{tab:t11-saturation}). The
+added until four per SM ($216.4$\,ms); eight per SM, the default, is $9.8\%$ slower than four, and
+sixteen $11.9\%$ slower (Table~\ref{tab:t11-saturation}). The
 last column, the driver's peak SM-busy reading, reports whether the multiprocessors were busy, not
 how many warps were resident; it reads $100\%$ at every point.
 
@@ -527,23 +527,23 @@ resident kernel on every corpus workload, from hardware counters under Nsight Co
 threads per block a block reserves $8{,}160$ registers, and an sm\_89 multiprocessor has
 $65{,}536$, so eight blocks fit: 256 resident threads against a maximum of $1{,}536$, an occupancy
 of $16.7\%$. The launch grid is also eight blocks per multiprocessor, so the two limits coincide.
-The measured occupancy is $14.1\%$ to $17.3\%$ on every corpus workload, over kernel durations that
-differ by a factor of seven hundred. Limiting the kernel to 128 registers halves the register
+The measured occupancy is $15.3\%$ to $17.3\%$ on every corpus workload, over kernel durations that
+differ by more than two orders of magnitude. Limiting the kernel to 128 registers halves the register
 allocation and leaves occupancy unchanged, so the grid, not the register count, sets it. Doubling
 the grid under that limit doubles residency and makes the kernel slower, increasingly so as the grid
 grows, because the added warps compete for the shared work queues without adding independent work.
 
-\textbf{Active lanes.} The canonicalization phase runs on the whole warp: refinement's loops are
-spread across the lanes, and the search's serial steps (individualization, orbit closure, backtracking)
-run on one lane while the others wait at warp barriers. Publication, signature, quotient and
-deduplication steps run on one lane. On \texttt{wpp} at depth six the kernel averages $3.5$ active
-lanes per warp out of $32$. Per-block \texttt{clock64} timing shows that, on the workloads with
-enough work to measure, canonicalization takes most block cycles, rewriting a few percent and
-matching under two.
+\textbf{Active lanes.} Single-record canonicalizations fan refinement loops across the warp, while
+batches pack up to $32$ children one per lane in two waves: Wave~1 runs depth-1-only IR inside each
+lane's slice of the block's scratch region and Wave~2 completes non-discrete states over the full
+region. On \texttt{wpp} at depth six the kernel averages $10.9$ active lanes per warp out of $32$,
+and across the corpus active lanes range from $4.4$ (\texttt{bigcycle}) to $15.4$ (\texttt{triangle}).
+Per-block \texttt{clock64} timing shows that on \texttt{wpp} at depth seven canonicalization's IR-key
+share is $37.2\%$ of the canonicalization bucket, with overflow-arena spill reduced to $788$ words.
 
 \textbf{Throughput.} No hardware unit is near its limit. On \texttt{wpp} at depth six SM
-throughput is $9.7\%$ of peak, memory throughput $24.3\%$ and DRAM $11.6\%$; across the corpus the
-maxima are $12.6\%$, $33.8\%$ and $16.1\%$. Atomic operations, which the work queues use, are
+throughput is $5.6\%$ of peak, memory throughput $12.8\%$ and DRAM $4.4\%$; across the corpus the
+maxima are $11.1\%$, $32.1\%$ and $18.8\%$. Atomic operations, which the work queues use, are
 served by L2, whose throughput is included in the memory figure.
 
 On the large workloads the device is therefore limited by the serial steps of the IR search, in
@@ -618,9 +618,9 @@ compares different computations; Section~\ref{sec:event-canon} reports how their
 and Table~\ref{tab:t6-quotient} reports quotient exploration. The static analysis of
 Section~\ref{sec:static-analysis} turns forwarding on or off per rule set. Table~\ref{tab:t9-ablation}
 gives best-of-$N$ wall times for both settings. On the one-edge left-hand side (depth eight) the
-analysis turns forwarding off, and forwarding on is $1.04\times$ slower. On the two-edge left-hand
-side (depth six) it turns forwarding on, and forwarding on is $1.01\times$ slower than off. Both settings give
-the same state and event counts on both workloads.
+analysis turns forwarding off, and forwarding on is within $3\%$ ($0.97\times$). On the two-edge
+left-hand side (depth six) it turns forwarding on, and forwarding off is $0.86\times$ of on. Both
+settings give the same state and event counts on both workloads.
 
 \begin{table}[htbp]
 \centering
@@ -673,8 +673,8 @@ evolution.}
 \subsection{Limitations}
 \label{sec:limitations}
 
-\textbf{Two machines.} The left-hand-side sweep, the occupancy table and the hardware-counter
-measurements ran on the AMD EPYC host and everything else on the Intel i9-14900K desktop of
+\textbf{Two machines.} The cross-domain L3 hardware-counter study of Section~\ref{sec:memory-scaling}
+ran on the AMD EPYC host and all benchmark tables on the Intel i9-14900K desktop of
 Section~\ref{sec:benchmarks}. The scaling results depend on each host's memory system and core
 count, and the thread count at which efficiency declines differs on other hardware.
 
