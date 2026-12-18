@@ -14,10 +14,24 @@
 // Deliberately NOT isomorphism-invariant: Automatic identifies states by CONTENT, so a
 // relabelling is a different state. That is the whole difference from the Full path.
 #include <cstdint>
+#include <type_traits>
 #include "hgcommon/core.hpp"  // HG_HD, FNV_OFFSET, fnv_hash, mix64
 
 namespace HG_NAMESPACE {
 namespace common {
+
+namespace detail {
+template <class C, typename = void>
+struct has_edge_tag_fn : std::false_type {};
+template <class C>
+struct has_edge_tag_fn<C, std::void_t<decltype(std::declval<const C&>().edge_tag())>> : std::true_type {};
+
+template <class C>
+HG_HD inline uint16_t cursor_edge_tag(const C& c) {
+    if constexpr (has_edge_tag_fn<C>::value) return c.edge_tag();
+    else return 0u;
+}
+}  // namespace detail
 
 struct ContentHasher {
     uint64_t h;
@@ -25,8 +39,9 @@ struct ContentHasher {
     HG_HD explicit ContentHasher(uint32_t edge_count)
         : h(fnv_hash(FNV_OFFSET, mix64(static_cast<uint64_t>(edge_count)))) {}
 
-    HG_HD void edge_begin(uint32_t arity) {
+    HG_HD void edge_begin(uint32_t arity, uint16_t tag = 0) {
         h = fnv_hash(h, mix64(static_cast<uint64_t>(arity)));
+        if (tag != 0u) h = fnv_hash(h, mix64(0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(tag)));
     }
     HG_HD void vertex(uint64_t v) { h = fnv_hash(h, mix64(v)); }
     HG_HD void edge_end() { h = fnv_hash(h, 0xDEADBEEFCAFEBABEull); }
@@ -55,6 +70,7 @@ struct UndirectedContentCursor {
         }
         return true;
     }
+    HG_HD uint16_t edge_tag() const { return detail::cursor_edge_tag(c); }
 };
 
 template <class Cursor>
@@ -77,6 +93,7 @@ HG_HD bool content_equal(CursorA& a, CursorB& b) {
         if (ha != hb) return false;
         if (!ha) return true;
         if (na != nb) return false;
+        if (detail::cursor_edge_tag(a) != detail::cursor_edge_tag(b)) return false;
         for (uint32_t k = 0; k < na; ++k)
             if (va[k] != vb[k]) return false;
     }
@@ -92,7 +109,7 @@ HG_HD uint64_t content_hash_of(const Cursor& start) {
     for (Cursor c = start; c.next(arity, v);) ++n;
     ContentHasher ch(n);
     for (Cursor c = start; c.next(arity, v);) {
-        ch.edge_begin(arity);
+        ch.edge_begin(arity, detail::cursor_edge_tag(c));
         for (uint32_t i = 0; i < arity; ++i) ch.vertex(static_cast<uint64_t>(v[i]));
         ch.edge_end();
     }

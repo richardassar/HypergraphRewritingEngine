@@ -795,6 +795,7 @@ class Hypergraph {
     // (hgcommon::ir_sym_edge) and content identity reads them as (min, max). Set before any
     // state is created.
     bool undirected_{false};
+    bool edge_tags_{false};
 
     // Genesis state: the empty state (no edges) from which all initial states originate
     // Created lazily on first call to get_or_create_genesis_state()
@@ -846,7 +847,8 @@ public:
         const VertexId* vertices,
         size_t requested_arity,
         EventId creator_event = INVALID_ID,
-        uint32_t step = 0
+        uint32_t step = 0,
+        uint16_t tag = 0
     );
 
     // A rewrite's edge ids and fresh vertex ids, consecutive, in one increment of the shared
@@ -855,12 +857,13 @@ public:
     void alloc_edges_and_vertices(uint32_t num_edges, uint32_t num_vertices, EdgeId& first_edge,
                                   VertexId& first_vertex);
     EdgeId create_edge_at(EdgeId eid, const VertexId* vertices, size_t requested_arity,
-                          EventId creator_event, uint32_t step);
+                          EventId creator_event, uint32_t step, uint16_t tag = 0);
 
     // Create edge from initializer list (convenience)
     EdgeId create_edge(std::initializer_list<VertexId> vertices,
                        EventId creator_event = INVALID_ID,
-                       uint32_t step = 0);
+                       uint32_t step = 0,
+                       uint16_t tag = 0);
 
     // Get edge by ID
     const Edge& get_edge(EdgeId eid) const;
@@ -1339,6 +1342,9 @@ public:
         update_keyed_state();
     }
     bool undirected() const { return undirected_; }
+
+    void set_edge_tags(bool on) { edge_tags_ = on; }
+    bool edge_tags() const { return edge_tags_; }
 
 
     // =========================================================================

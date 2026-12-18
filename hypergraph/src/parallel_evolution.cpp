@@ -144,12 +144,15 @@ void ParallelEvolutionEngine::evolve(
     // Create initial state
     std::vector<EdgeId> edge_ids;
     for (const auto& edge : initial_edges) {
-        EdgeId eid = hg_->create_edge(edge.data(), edge.size());
+        const uint16_t tag = edge_tags_ ? static_cast<uint16_t>(edge[0]) : uint16_t(0);
+        const VertexId* verts = edge_tags_ ? (edge.data() + 1) : edge.data();
+        const size_t arity = edge_tags_ ? (edge.size() - 1) : edge.size();
+        EdgeId eid = hg_->create_edge(verts, arity, INVALID_ID, 0, tag);
         edge_ids.push_back(eid);
 
         // Track max vertex ID to ensure fresh vertices don't collide
-        for (VertexId v : edge) {
-            hg_->reserve_vertices(v);
+        for (size_t i = 0; i < arity; ++i) {
+            hg_->reserve_vertices(verts[i]);
         }
     }
 
@@ -374,10 +377,13 @@ StateId ParallelEvolutionEngine::create_initial_state_only(
     // Create edges
     std::vector<EdgeId> edge_ids;
     for (const auto& edge : edges) {
-        EdgeId eid = hg_->create_edge(edge.data(), edge.size());
+        const uint16_t tag = edge_tags_ ? static_cast<uint16_t>(edge[0]) : uint16_t(0);
+        const VertexId* verts = edge_tags_ ? (edge.data() + 1) : edge.data();
+        const size_t arity = edge_tags_ ? (edge.size() - 1) : edge.size();
+        EdgeId eid = hg_->create_edge(verts, arity, INVALID_ID, 0, tag);
         edge_ids.push_back(eid);
-        for (VertexId v : edge) {
-            hg_->reserve_vertices(v);
+        for (size_t i = 0; i < arity; ++i) {
+            hg_->reserve_vertices(verts[i]);
         }
     }
 
@@ -404,10 +410,13 @@ StateId ParallelEvolutionEngine::create_and_register_initial_state(
     // Create edges
     std::vector<EdgeId> edge_ids;
     for (const auto& edge : edges) {
-        EdgeId eid = hg_->create_edge(edge.data(), edge.size());
+        const uint16_t tag = edge_tags_ ? static_cast<uint16_t>(edge[0]) : uint16_t(0);
+        const VertexId* verts = edge_tags_ ? (edge.data() + 1) : edge.data();
+        const size_t arity = edge_tags_ ? (edge.size() - 1) : edge.size();
+        EdgeId eid = hg_->create_edge(verts, arity, INVALID_ID, 0, tag);
         edge_ids.push_back(eid);
-        for (VertexId v : edge) {
-            hg_->reserve_vertices(v);
+        for (size_t i = 0; i < arity; ++i) {
+            hg_->reserve_vertices(verts[i]);
         }
     }
 
@@ -2753,6 +2762,7 @@ void ParallelEvolutionEngine::execute_scan_task(const ScanTaskData& data) {
             HG_STAT(match_join_for(data.state)->trace.fetch_or(4u | 8u, std::memory_order_relaxed));
             const PatternEdge& pattern_edge = rule.lhs[pos];
             const auto& edge = get_edge(produced);
+            if (edge.tag != pattern_edge.tag) continue;
 
             const VariableBinding unbound;
             const uint8_t omask =
@@ -2804,6 +2814,7 @@ void ParallelEvolutionEngine::execute_scan_task(const ScanTaskData& data) {
             if (should_stop_.load(std::memory_order_relaxed)) break;
             const EdgeId candidate = data.seeds[i];
             const auto& edge = get_edge(candidate);
+            if (edge.tag != first_edge.tag) continue;
 
             uint8_t omask = 1u;
             if constexpr (Unordered::value)
@@ -2924,8 +2935,9 @@ void ParallelEvolutionEngine::execute_expand_task(const ExpandTaskData& data) {
         [&](EdgeId candidate, const auto& edge) {
             if (should_stop_.load(std::memory_order_relaxed)) return;
 
-            // Skip if already matched
+            // Skip if already matched or tag mismatches
             if (data.contains_edge(candidate)) return;
+            if (edge.tag != pattern_edge.tag) return;
             if (symmetry_breaking_ && !undirected_ && rule.sym.has_lt) {
                 uint8_t pat_so_far[MAX_PATTERN_EDGES];
                 for (uint8_t i = 0; i < data.num_matched; ++i)

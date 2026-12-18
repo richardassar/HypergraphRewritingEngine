@@ -192,6 +192,19 @@ struct PatternMatchingContext {
 // Candidate Generation (HGMatch Algorithm 4)
 // =============================================================================
 
+namespace detail {
+template <typename EdgeT, typename = void>
+struct has_edge_tag : std::false_type {};
+template <typename EdgeT>
+struct has_edge_tag<EdgeT, std::void_t<decltype(std::declval<const EdgeT&>().tag)>> : std::true_type {};
+
+template <typename EdgeT>
+inline uint16_t edge_tag_of(const EdgeT& e) {
+    if constexpr (has_edge_tag<EdgeT>::value) return static_cast<uint16_t>(e.tag);
+    else return 0u;
+}
+}  // namespace detail
+
 template<typename EdgeAccessor, typename CandidateCallback>
 void generate_candidates(
     const PatternEdge& pattern_edge,
@@ -221,14 +234,14 @@ void generate_candidates(
     if (num_bound == 0) {
         if (pattern_sig.num_distinct() == pattern_edge.arity) {
             // All-distinct pattern edge: it imposes no vertex-repetition constraint, so
-            // every arity-k edge of this state is a candidate. Scan this state's own edges
-            // once and keep those of matching arity. validate_candidate re-checks arity
-            // downstream.
+            // every arity-k edge of this state with matching tag is a candidate. Scan this
+            // state's own edges once and keep those of matching arity and tag.
             HG_MATCH_BRANCH_HIT(0);
             const uint8_t want_arity = pattern_edge.arity;
+            const uint16_t want_tag = pattern_edge.tag;
             state_edges.for_each([&](EdgeId eid) {
                 const auto& edge = get_edge(eid);
-                if (edge.arity == want_arity) {
+                if (edge.arity == want_arity && detail::edge_tag_of(edge) == want_tag) {
                     on_candidate(eid, edge);
                 }
             });
@@ -240,7 +253,7 @@ void generate_candidates(
                 pattern_sig,
                 [&](EdgeId eid) {
                     const auto& edge = get_edge(eid);
-                    return EdgeSignature::from_edge(edge.vertices, edge.arity);
+                    return EdgeSignature::from_edge(edge.vertices, edge.arity, detail::edge_tag_of(edge));
                 },
                 [&](EdgeId eid) { on_candidate(eid, get_edge(eid)); });
         }
@@ -248,9 +261,11 @@ void generate_candidates(
         // Have bound variables: use inverted index intersection. The intersection has
         // already fetched each edge to test containment; it hands that edge to us.
         HG_MATCH_BRANCH_HIT(2);
+        const uint16_t want_tag = pattern_edge.tag;
         candidates.for_each_edge_containing_all(
             bound_vertices, num_bound,
             [&](EdgeId eid, const auto& edge) {
+                if (detail::edge_tag_of(edge) != want_tag) return;
                 // Check bound vertices at the required positions. No signature test here:
                 // validate_candidate (run by on_candidate) binds each variable on first
                 // occurrence and checks equality on repeat, which enforces exactly the
@@ -314,11 +329,13 @@ struct HostJoinContext {
     uint8_t        order_at(uint8_t k)      const { return mc->rule->match_order[k]; }
     const uint8_t* pattern_vars(uint8_t p)  const { return mc->rule->lhs[p].vars; }
     uint8_t        pattern_arity(uint8_t p) const { return mc->rule->lhs[p].arity; }
+    uint16_t       pattern_tag(uint8_t p)   const { return mc->rule->lhs[p].tag; }
 
     Candidate candidate_of(EdgeId e) const { return Candidate{e, &mc->get_edge(e)}; }
     EdgeId    candidate_id(const Candidate& c)      const { return c.id; }
     const VertexId* edge_vertices(const Candidate& c) const { return c.edge->vertices; }
     uint8_t         edge_arity(const Candidate& c)    const { return c.edge->arity; }
+    uint16_t        edge_tag(const Candidate& c)      const { return detail::edge_tag_of(*c.edge); }
 
     // Every enumeration branch in generate_candidates is already filtered by the state's edge
     // bitset, so a candidate reaching the join is in the state by construction. A SEEDED join
@@ -516,7 +533,7 @@ void find_matches(
     // Create a signature accessor that computes on-the-fly
     auto compute_signature = [&get_edge](EdgeId eid) -> EdgeSignature {
         const auto& edge = get_edge(eid);
-        return EdgeSignature::from_edge(edge.vertices, edge.arity);
+        return EdgeSignature::from_edge(edge.vertices, edge.arity, detail::edge_tag_of(edge));
     };
 
     find_matches(rule, rule_index, state_id, state_edges,
@@ -782,6 +799,7 @@ private:
 
     static bool less(const EdgeSignature& a, const EdgeSignature& b) {
         if (a.arity != b.arity) return a.arity < b.arity;
+        if (a.tag != b.tag) return a.tag < b.tag;
         return std::memcmp(a.pattern, b.pattern, a.arity) < 0;
     }
     uint32_t id_of(const EdgeSignature& sig) const {
@@ -801,7 +819,19 @@ private:
     template<typename F>
     void for_each_accepting(const EdgeSignature& data_sig, F&& f) const {
         if (data_sig.arity > MAX_ARITY) return;
-        for (uint32_t s = arity_begin_[data_sig.arity]; s < arity_begin_[data_sig.arity + 1u]; ++s)
+        const uint32_t lo = arity_begin_[data_sig.arity];
+        const uint32_t hi = arity_begin_[data_sig.arity + 1u];
+        if (lo == hi) return;
+        // sigs_[lo..hi) is sorted by (tag, pattern); binary search directly to data_sig.tag
+        // so large tagged rule sets dispatch in O(log T) instead of scanning every tag.
+        uint32_t s = lo;
+        if (sigs_[lo].tag < data_sig.tag) {
+            auto it = std::lower_bound(
+                sigs_.begin() + lo, sigs_.begin() + hi, data_sig.tag,
+                [](const EdgeSignature& sig, uint16_t t) { return sig.tag < t; });
+            s = static_cast<uint32_t>(it - sigs_.begin());
+        }
+        for (; s < hi && sigs_[s].tag == data_sig.tag; ++s)
             if (signature_compatible(data_sig, sigs_[s])) f(s);
     }
     template<typename KeyVec>

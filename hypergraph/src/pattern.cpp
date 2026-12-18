@@ -79,11 +79,12 @@ void RewriteRule::compute_match_order() {
 // PatternEdge
 // =============================================================================
 
-PatternEdge::PatternEdge() : arity(0) {
+PatternEdge::PatternEdge() : arity(0), tag(0) {
     std::memset(vars, 0, MAX_ARITY);
 }
 
-PatternEdge::PatternEdge(std::initializer_list<uint8_t> var_list) : arity(0) {
+PatternEdge::PatternEdge(std::initializer_list<uint8_t> var_list, uint16_t tag_)
+    : arity(0), tag(tag_) {
     if (var_list.size() > MAX_ARITY) {
         throw std::length_error("PatternEdge: arity exceeds MAX_ARITY");
     }
@@ -93,7 +94,8 @@ PatternEdge::PatternEdge(std::initializer_list<uint8_t> var_list) : arity(0) {
     }
 }
 
-PatternEdge::PatternEdge(const uint8_t* var_array, uint8_t n) : arity(n) {
+PatternEdge::PatternEdge(const uint8_t* var_array, uint8_t n, uint16_t tag_)
+    : arity(n), tag(tag_) {
     if (n > MAX_ARITY) {
         throw std::length_error("PatternEdge: arity exceeds MAX_ARITY");
     }
@@ -108,7 +110,7 @@ uint8_t PatternEdge::var_at(uint8_t pos) const {
 }
 
 EdgeSignature PatternEdge::signature() const {
-    return EdgeSignature::from_pattern(vars, arity);
+    return EdgeSignature::from_pattern(vars, arity, tag);
 }
 
 uint32_t PatternEdge::var_mask() const {
@@ -120,7 +122,7 @@ uint32_t PatternEdge::var_mask() const {
 }
 
 bool PatternEdge::operator==(const PatternEdge& other) const {
-    if (arity != other.arity) return false;
+    if (arity != other.arity || tag != other.tag) return false;
     for (uint8_t i = 0; i < arity; ++i) {
         if (vars[i] != other.vars[i]) return false;
     }
@@ -182,19 +184,19 @@ RuleBuilder::RuleBuilder(uint16_t index) {
     rule_.index = index;
 }
 
-RuleBuilder& RuleBuilder::lhs(std::initializer_list<uint8_t> vars) {
+RuleBuilder& RuleBuilder::lhs(std::initializer_list<uint8_t> vars, uint16_t tag) {
     if (rule_.num_lhs_edges >= MAX_PATTERN_EDGES) {
         throw std::length_error("RuleBuilder::lhs: exceeds MAX_PATTERN_EDGES");
     }
-    rule_.lhs[rule_.num_lhs_edges++] = PatternEdge(vars);
+    rule_.lhs[rule_.num_lhs_edges++] = PatternEdge(vars, tag);
     return *this;
 }
 
-RuleBuilder& RuleBuilder::rhs(std::initializer_list<uint8_t> vars) {
+RuleBuilder& RuleBuilder::rhs(std::initializer_list<uint8_t> vars, uint16_t tag) {
     if (rule_.num_rhs_edges >= MAX_PATTERN_EDGES) {
         throw std::length_error("RuleBuilder::rhs: exceeds MAX_PATTERN_EDGES");
     }
-    rule_.rhs[rule_.num_rhs_edges++] = PatternEdge(vars);
+    rule_.rhs[rule_.num_rhs_edges++] = PatternEdge(vars, tag);
     return *this;
 }
 

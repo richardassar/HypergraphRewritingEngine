@@ -589,6 +589,9 @@ static void parse_job(P& parser, hgffi::ParsedJob& req) {
                             } else if (option_key == "SymmetryBreaking") {
                                 // Emit only the lexicographically least match of each directed rule automorphism orbit
                                 req.symmetry_breaking = value;
+                            } else if (option_key == "EdgeTags") {
+                                // Every edge carries a leading uint16 tag [tag, v0, v1, ...]
+                                req.edge_tags = value;
                             } else {
                                 // AN OPTION THIS BUILD DOES NOT KNOW IS NAMED, NOT DROPPED.
                                 // Every branch above matches a specific key, so reaching here
@@ -688,10 +691,17 @@ static std::vector<hypergraph::RewriteRule> build_rules(const hgffi::ParsedJob& 
                 if (num_edges >= hypergraph::MAX_PATTERN_EDGES) break;
                 hypergraph::PatternEdge& pe = out[num_edges++];
                 pe.arity = 0;
-                for (int64_t v : edge) {
+                pe.tag = 0;
+                size_t start = 0;
+                if (req.edge_tags && !edge.empty()) {
+                    pe.tag = static_cast<uint16_t>(edge[0]);
+                    start = 1;
+                }
+                for (size_t i = start; i < edge.size(); ++i) {
                     if (pe.arity >= hypergraph::MAX_ARITY) break;
-                    pe.vars[pe.arity++] = static_cast<uint8_t>(v);
-                    if (static_cast<uint8_t>(v) > max_var) max_var = static_cast<uint8_t>(v);
+                    const uint8_t v = static_cast<uint8_t>(edge[i]);
+                    pe.vars[pe.arity++] = v;
+                    if (v > max_var) max_var = v;
                 }
             }
         };
@@ -714,18 +724,38 @@ static void refuse_invalid_input(const hgffi::ParsedJob& req) {
                                  "the in-process Python client (hgevolve, transition_cost=f)");
     if (req.initial_states_raw.empty())
         throw std::runtime_error("InitialStates is empty; give at least one state with at least one edge");
+    if (req.edge_tags && req.state_canon_mode == hypergraph::StateCanonicalizationMode::Full) {
+        throw std::runtime_error(
+            "\"EdgeTags\" -> True is not supported with \"CanonicalizeStates\" -> \"Full\"; "
+            "use \"None\" or \"Automatic\"");
+    }
+    const size_t tag_off = req.edge_tags ? 1u : 0u;
     for (size_t si = 0; si < req.initial_states_raw.size(); ++si) {
         const auto& state = req.initial_states_raw[si];
         if (state.empty())
             throw std::runtime_error("initial state " + std::to_string(si) +
                                      " has no edges; a state needs at least one edge");
         for (size_t ei = 0; ei < state.size(); ++ei) {
-            const size_t a = state[ei].size();
-            if (a == 0 || a > hypergraph::MAX_ARITY)
-                throw std::runtime_error("initial state " + std::to_string(si) + " edge " +
-                                         std::to_string(ei) + " has arity " + std::to_string(a) +
-                                         "; an edge has arity 1 to " +
-                                         std::to_string(hypergraph::MAX_ARITY));
+            const auto& edge = state[ei];
+            if (req.edge_tags) {
+                if (edge.size() < 2 || edge.size() > hypergraph::MAX_ARITY + 1u)
+                    throw std::runtime_error("initial state " + std::to_string(si) + " edge " +
+                                             std::to_string(ei) +
+                                             ": with EdgeTags -> True an edge is [tag, v0, ...] "
+                                             "with 1 to " +
+                                             std::to_string(hypergraph::MAX_ARITY) + " vertices");
+                if (edge[0] < 0 || edge[0] > 65535)
+                    throw std::runtime_error("initial state " + std::to_string(si) + " edge " +
+                                             std::to_string(ei) + " has out-of-range tag " +
+                                             std::to_string(edge[0]) + " (must be 0..65535)");
+            } else {
+                const size_t a = edge.size();
+                if (a == 0 || a > hypergraph::MAX_ARITY)
+                    throw std::runtime_error("initial state " + std::to_string(si) + " edge " +
+                                             std::to_string(ei) + " has arity " + std::to_string(a) +
+                                             "; an edge has arity 1 to " +
+                                             std::to_string(hypergraph::MAX_ARITY));
+            }
         }
     }
     for (size_t ri = 0; ri < req.parsed_rules_raw.size(); ++ri) {
@@ -741,11 +771,23 @@ static void refuse_invalid_input(const hgffi::ParsedJob& req) {
                                          std::to_string(hypergraph::MAX_PATTERN_EDGES) + " edges");
             for (size_t ei = 0; ei < sides[side].size(); ++ei) {
                 const auto& edge = sides[side][ei];
-                if (edge.empty() || edge.size() > hypergraph::MAX_ARITY)
+                if (req.edge_tags) {
+                    if (edge.size() < 2 || edge.size() > hypergraph::MAX_ARITY + 1u)
+                        throw std::runtime_error(where + " edge " + std::to_string(ei) +
+                                                 ": with EdgeTags -> True an edge is [tag, v0, ...] "
+                                                 "with 1 to " +
+                                                 std::to_string(hypergraph::MAX_ARITY) + " vertices");
+                    if (edge[0] < 0 || edge[0] > 65535)
+                        throw std::runtime_error(where + " edge " + std::to_string(ei) +
+                                                 " has out-of-range tag " + std::to_string(edge[0]) +
+                                                 " (must be 0..65535)");
+                } else if (edge.empty() || edge.size() > hypergraph::MAX_ARITY) {
                     throw std::runtime_error(where + " edge " + std::to_string(ei) + " has arity " +
                                              std::to_string(edge.size()) + "; an edge has arity 1 to " +
                                              std::to_string(hypergraph::MAX_ARITY));
-                for (int64_t v : edge) {
+                }
+                for (size_t vi = tag_off; vi < edge.size(); ++vi) {
+                    const int64_t v = edge[vi];
                     if (v < 0)
                         throw std::runtime_error(where + " edge " + std::to_string(ei) +
                                                  " has a negative pattern variable");
@@ -758,9 +800,10 @@ static void refuse_invalid_input(const hgffi::ParsedJob& req) {
         }
     }
     if (req.undirected_edges) {
+        const size_t max_und_len = 2u + tag_off;
         for (size_t si = 0; si < req.initial_states_raw.size(); ++si)
             for (size_t ei = 0; ei < req.initial_states_raw[si].size(); ++ei)
-                if (req.initial_states_raw[si][ei].size() > 2)
+                if (req.initial_states_raw[si][ei].size() > max_und_len)
                     throw std::runtime_error(
                         "\"UndirectedEdges\" -> True: initial state " + std::to_string(si) +
                         " edge " + std::to_string(ei) +
@@ -1008,15 +1051,17 @@ static void configure_and_evolve(hgffi::ParsedJob& req, hypergraph::Hypergraph& 
     // refuse_invalid_input.
     for (const hypergraph::RewriteRule& rule : build_rules(req)) engine.add_rule(rule);
     hg.set_undirected(req.undirected_edges);
+    hg.set_edge_tags(req.edge_tags);
     engine.set_undirected(req.undirected_edges);
     engine.set_injective_vertices(req.injective_vertices);
     engine.set_symmetry_breaking(req.symmetry_breaking);
+    engine.set_edge_tags(req.edge_tags);
 
     // GeodesicSources are given in the user's labels; initial_vertex_map translates them at the
     // geodesic block (initial vertices keep their engine ids through the evolution).
     std::unordered_map<int64_t, hypergraph::VertexId> initial_vertex_map;
-    const auto initial_states =
-        hgffi::dense_initial_states<hypergraph::VertexId>(req.initial_states_raw, &initial_vertex_map);
+    const auto initial_states = hgffi::dense_initial_states<hypergraph::VertexId>(
+        req.initial_states_raw, &initial_vertex_map, req.edge_tags);
 
     // Run the evolution. Abort is a process kill by the parent, so there is
     // no cooperative abort; progress (when requested) is reported through the
@@ -1791,10 +1836,14 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
                 const hypergraph::State& state = hg.get_state(sid);
                 std::vector<std::pair<int64_t, std::vector<uint32_t>>> edges;
                 edges.reserve(state.edges.count());
+                const bool tagged = hg.edge_tags();
                 state.edges.for_each([&](hypergraph::EdgeId eid) {
                     const hypergraph::Edge& e = hg.get_edge(eid);
-                    edges.emplace_back(static_cast<int64_t>(eid),
-                                       std::vector<uint32_t>(e.vertices, e.vertices + e.arity));
+                    std::vector<uint32_t> vals;
+                    vals.reserve(e.arity + (tagged ? 1u : 0u));
+                    if (tagged) vals.push_back(static_cast<uint32_t>(e.tag));
+                    vals.insert(vals.end(), e.vertices, e.vertices + e.arity);
+                    edges.emplace_back(static_cast<int64_t>(eid), std::move(vals));
                 });
                 uint64_t exact_hash = 0;
                 if (req.include_canonical_hashes) {
@@ -2160,10 +2209,14 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
             // canonical form, numbered from 0 (hgmarshal::state_record_edges).
             auto state_edges = [&](hypergraph::StateId sid,
                                    std::vector<std::pair<int64_t, std::vector<uint32_t>>>& out) {
+                const bool tagged = hg.edge_tags();
                 hg.get_state(sid).edges.for_each([&](hypergraph::EdgeId eid) {
                     const hypergraph::Edge& edge = hg.get_edge(eid);
-                    out.emplace_back(static_cast<int64_t>(eid),
-                                     std::vector<uint32_t>(edge.vertices, edge.vertices + edge.arity));
+                    std::vector<uint32_t> vals;
+                    vals.reserve(edge.arity + (tagged ? 1u : 0u));
+                    if (tagged) vals.push_back(static_cast<uint32_t>(edge.tag));
+                    vals.insert(vals.end(), edge.vertices, edge.vertices + edge.arity);
+                    out.emplace_back(static_cast<int64_t>(eid), std::move(vals));
                 });
                 hgmarshal::state_record_edges(full_canonicalization, req.undirected_edges, out);
             };
@@ -2497,9 +2550,11 @@ static void run_job(const Parse& parse, const HostBridge& host, Out& reply) {
             const uint32_t num_edges = hg.num_edges();
             for (uint32_t eid = 0; eid < num_edges; ++eid)
                 if (hg.get_edge(eid).id != hypergraph::INVALID_ID) ids.push_back(eid);
+            const bool tagged = hg.edge_tags();
             reply.global_edges(ids.size(), on_workers, [&](size_t i, auto&& put) {
                 const hypergraph::Edge& edge = hg.get_edge(ids[i]);
-                put(static_cast<int64_t>(ids[i]), edge.arity, [&](auto&& f) {
+                put(static_cast<int64_t>(ids[i]), edge.arity + (tagged ? 1u : 0u), [&](auto&& f) {
+                    if (tagged) f(static_cast<int64_t>(edge.tag));
                     for (uint8_t k = 0; k < edge.arity; ++k) f(static_cast<int64_t>(edge.vertices[k]));
                 });
             });

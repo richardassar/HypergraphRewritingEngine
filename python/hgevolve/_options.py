@@ -138,6 +138,7 @@ OPTIONS = {
     "undirected_edges": ("UndirectedEdges", _bool),
     "injective_vertices": ("InjectiveVertices", _bool),
     "symmetry_breaking": ("SymmetryBreaking", _bool),
+    "edge_tags": ("EdgeTags", _bool),
     "generational": ("Generational", _bool),
     "event_ordering_function": ("EventOrderingFunction", _event_ordering),
     "max_successor_states_per_parent": ("MaxSuccessorStatesPerParent", _count),
@@ -234,9 +235,11 @@ def _as_list(x):
     return x.tolist() if hasattr(x, "tolist") else x
 
 
-def rules_association(rules):
+def rules_association(rules, edge_tags=False):
     """{"Rule1": Rule[lhs, rhs], ...}, each rule's labels numbered from 0 by first appearance in
-    the left side and then the right side, as HGEvolve's normalizeRule numbers them."""
+    the left side and then the right side, as HGEvolve's normalizeRule numbers them. When
+    `edge_tags` is True, each edge is [tag, v0, v1, ...] where `tag` is kept as a raw integer in
+    0..65535 and only v0, v1, ... are numbered as pattern variables."""
     rules = _as_list(rules)
     if isinstance(rules, tuple) and len(rules) == 2 and all(
             isinstance(side, (list, tuple)) and all(_is_edge(_as_list(e)) for e in side)
@@ -252,21 +255,35 @@ def rules_association(rules):
             raise ValueError(f"rule {i}: a side is a list of edges, an edge a non-empty list of "
                              f"vertices, and the left side has at least one edge: {rule!r}")
         number = {}
-        for e in list(lhs) + list(rhs):
-            for v in _as_list(e):
-                number.setdefault(v, len(number))
-        out[f"Rule{i + 1}"] = Function("Rule", [[[number[v] for v in _as_list(e)] for e in lhs],
-                                                [[number[v] for v in _as_list(e)] for e in rhs]])
+        if edge_tags:
+            for e in list(lhs) + list(rhs):
+                el = _as_list(e)
+                if len(el) < 2 or isinstance(el[0], bool) or not isinstance(el[0], int) or not (0 <= el[0] <= 65535):
+                    raise ValueError(f"rule {i}: with edge_tags=True, each edge must be [tag, v0, ...] "
+                                     f"with integer tag in 0..65535, got {el!r}")
+                for v in el[1:]:
+                    number.setdefault(v, len(number))
+            out[f"Rule{i + 1}"] = Function("Rule", [
+                [[int(_as_list(e)[0])] + [number[v] for v in _as_list(e)[1:]] for e in lhs],
+                [[int(_as_list(e)[0])] + [number[v] for v in _as_list(e)[1:]] for e in rhs],
+            ])
+        else:
+            for e in list(lhs) + list(rhs):
+                for v in _as_list(e):
+                    number.setdefault(v, len(number))
+            out[f"Rule{i + 1}"] = Function("Rule", [[[number[v] for v in _as_list(e)] for e in lhs],
+                                                    [[number[v] for v in _as_list(e)] for e in rhs]])
     return out
 
 
-def initial_states(initial, seed=None):
+def initial_states(initial, seed=None, edge_tags=False):
     """The initial states as lists of edges of integers. One hypergraph is one state; a list of
     hypergraphs is several. Vertices that are not all integers are numbered from 0 by first
-    appearance across the states, as HGEvolve's normalizeInitialStates numbers them. A name
-    ("Grid") or a spec dict ({"Type": "BrillLindquist", "Density": 400, ...}) is a generated
-    initial condition: its edges (initial_condition). A spec without "Seed" takes `seed`, as
-    HGEvolve's takes "RandomSeed"; None draws one."""
+    appearance across the states, as HGEvolve's normalizeInitialStates numbers them. When
+    `edge_tags` is True, each edge is [tag, v0, v1, ...] with `tag` kept as an integer in 0..65535
+    and only v0, v1, ... normalized. A name ("Grid") or a spec dict ({"Type": "BrillLindquist",
+    "Density": 400, ...}) is a generated initial condition: its edges (initial_condition). A spec
+    without "Seed" takes `seed`, as HGEvolve's takes "RandomSeed"; None draws one."""
     if isinstance(initial, (dict, str)):
         spec = {"Type": initial} if isinstance(initial, str) else dict(initial)
         if "Seed" not in spec:
@@ -285,15 +302,23 @@ def initial_states(initial, seed=None):
             raise ValueError(_INITIAL)
         edges = [e if type(e) is list else list(_as_list(e)) for e in s]
         for e in edges:
-            if not e:
-                raise ValueError(_INITIAL)
-            labels.update(map(type, e))
+            if edge_tags:
+                if len(e) < 2 or isinstance(e[0], bool) or not isinstance(e[0], int) or not (0 <= e[0] <= 65535):
+                    raise ValueError(f"with edge_tags=True, each edge must be [tag, v0, ...] "
+                                     f"with integer tag in 0..65535, got {e!r}")
+                labels.update(map(type, e[1:]))
+            else:
+                if not e:
+                    raise ValueError(_INITIAL)
+                labels.update(map(type, e))
         out.append(edges)
     if labels <= {int}:
         return out
     if any(issubclass(t, (list, tuple)) for t in labels):
         raise ValueError(_INITIAL)
     number = {}
+    if edge_tags:
+        return [[[int(e[0])] + [number.setdefault(v, len(number)) for v in e[1:]] for e in s] for s in out]
     return [[[number.setdefault(v, len(number)) for v in e] for e in s] for s in out]
 
 

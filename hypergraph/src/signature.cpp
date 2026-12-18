@@ -6,9 +6,10 @@
 namespace HG_NAMESPACE {
 namespace engine {
 
-EdgeSignature EdgeSignature::from_pattern(const uint8_t* vars, uint8_t arity) {
+EdgeSignature EdgeSignature::from_pattern(const uint8_t* vars, uint8_t arity, uint16_t tag) {
     EdgeSignature sig;
     sig.arity = arity;
+    sig.tag = tag;
     std::memset(sig.pattern, 0, MAX_ARITY);
 
     if (arity == 0) return sig;
@@ -47,18 +48,23 @@ EdgeSignature EdgeSignature::from_pattern(const uint8_t* vars, uint8_t arity) {
 // EdgeSignature accessors
 // =============================================================================
 
-EdgeSignature EdgeSignature::from_edge(const VertexId* vertices, uint8_t arity) {
+EdgeSignature EdgeSignature::from_edge(const VertexId* vertices, uint8_t arity, uint16_t tag) {
     EdgeSignature sig;
     sig.arity = arity;
+    sig.tag = tag;
     std::memset(sig.pattern, 0, MAX_ARITY);
     hgcommon::signature_pattern_from_vertices(vertices, arity, sig.pattern);
     return sig;
 }
 
-uint64_t EdgeSignature::hash() const { return hgcommon::signature_hash(arity, pattern); }
+uint64_t EdgeSignature::hash() const {
+    uint64_t h = hgcommon::signature_hash(arity, pattern);
+    if (tag != 0u) h = hgcommon::fnv_hash(h, hgcommon::mix64(static_cast<uint64_t>(tag)));
+    return h;
+}
 
 bool EdgeSignature::operator==(const EdgeSignature& other) const {
-    if (arity != other.arity) return false;
+    if (arity != other.arity || tag != other.tag) return false;
     for (uint8_t i = 0; i < arity; ++i) {
         if (pattern[i] != other.pattern[i]) return false;
     }
@@ -75,6 +81,7 @@ uint8_t EdgeSignature::num_distinct() const {
 
 bool signature_compatible(const EdgeSignature& data_sig,
                           const EdgeSignature& pattern_sig) {
+    if (data_sig.tag != pattern_sig.tag) return false;
     return hgcommon::signature_compatible(data_sig.arity, data_sig.pattern,
                                           pattern_sig.arity, pattern_sig.pattern);
 }

@@ -59,7 +59,8 @@ inline void append_saturation_warnings(bool events_requested, uint64_t num_event
 template <class VertexIdT>
 std::vector<std::vector<std::vector<VertexIdT>>> dense_initial_states(
     const std::vector<std::vector<std::vector<int64_t>>>& raw,
-    std::unordered_map<int64_t, VertexIdT>* labels = nullptr) {
+    std::unordered_map<int64_t, VertexIdT>* labels = nullptr,
+    bool edge_tags = false) {
     std::unordered_map<int64_t, VertexIdT> map;
     std::vector<std::vector<std::vector<VertexIdT>>> out;
     out.reserve(raw.size());
@@ -69,8 +70,13 @@ std::vector<std::vector<std::vector<VertexIdT>>> dense_initial_states(
         for (const auto& edge : state) {
             std::vector<VertexIdT> e;
             e.reserve(edge.size());
-            for (int64_t v : edge)
-                e.push_back(map.try_emplace(v, static_cast<VertexIdT>(map.size())).first->second);
+            size_t start = 0;
+            if (edge_tags && !edge.empty()) {
+                e.push_back(static_cast<VertexIdT>(edge[0]));
+                start = 1;
+            }
+            for (size_t i = start; i < edge.size(); ++i)
+                e.push_back(map.try_emplace(edge[i], static_cast<VertexIdT>(map.size())).first->second);
             edges.push_back(std::move(e));
         }
         out.push_back(std::move(edges));
@@ -130,6 +136,9 @@ struct ParsedJob {
     // "SymmetryBreaking": emit only the lexicographically least match of each directed rule
     // automorphism orbit (hgcommon/directed_sym_core.hpp).
     bool symmetry_breaking = false;
+    // "EdgeTags": every edge carries a leading uint16 type tag [tag, v0, v1, ...] stored inline on
+    // Edge and indexed by LhsSignatureIndex.
+    bool edge_tags = false;
     // "EventOrderingFunction": SetReplace's ordering names, in priority order, and the order they
     // make (hgcommon::event_order_compare; 0: the option is absent or None). Each state's next
     // state applies its one match first in that order

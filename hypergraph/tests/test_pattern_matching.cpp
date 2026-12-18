@@ -1015,3 +1015,70 @@ TEST(PatternMatching, DirectedSymmetryBreakingExactOrbits) {
     EXPECT_EQ(c3_on, 1u);
 }
 
+TEST(PatternMatching, EdgeTagsIsolateRulesAndPreserveInlineEdgeSize) {
+    static_assert(sizeof(Edge) <= 32, "Tagged Edge must stay <= 32 bytes");
+    Hypergraph hg;
+    hg.set_edge_tags(true);
+
+    // Three parallel binary edges on the same endpoints with distinct tags 1, 2, 3.
+    EdgeId e1 = hg.create_edge({0, 1}, INVALID_ID, 0, 1);
+    EdgeId e2 = hg.create_edge({0, 1}, INVALID_ID, 0, 2);
+    EdgeId e3 = hg.create_edge({1, 2}, INVALID_ID, 0, 3);
+    StateId s = hg.create_state({e1, e2, e3});
+    const State& st = hg.get_state(s);
+    auto get_sig = [&](EdgeId eid) -> const EdgeSignature& { return hg.edge_signature(eid); };
+
+    // Rule requiring tag 1 then tag 3 matches ONLY (e1, e3), never (e2, e3).
+    RewriteRule r13 = make_rule(0)
+        .lhs({0, 1}, 1).lhs({1, 2}, 3)
+        .rhs({0, 2}, 7)
+        .build();
+    // Rule requiring tag 99 matches nothing.
+    RewriteRule r99 = make_rule(1)
+        .lhs({0, 1}, 99)
+        .rhs({1, 0}, 99)
+        .build();
+
+    std::vector<RewriteRule> rules = {r13, r99};
+    LhsSignatureIndex idx;
+    idx.build(rules.data(), rules.size(), LhsSignatureIndex::Positions::Seed);
+    StateEdges se;
+    std::vector<uint64_t> keys;
+    std::vector<std::pair<EdgeId, EdgeId>> matched;
+    find_matches_indexed(
+        idx, rules.data(), s, st.edges, AncestryCandidates{&hg, s, &st.edges},
+        hg.edge_accessor(), get_sig,
+        [&](uint16_t ridx, const EdgeId* es, uint8_t ne, const VariableBinding&, StateId) {
+            EXPECT_EQ(ridx, 0u);
+            ASSERT_EQ(ne, 2u);
+            matched.emplace_back(es[0], es[1]);
+        },
+        se, keys, false, false);
+    ASSERT_EQ(matched.size(), 1u);
+    EXPECT_EQ(matched[0].first, e1);
+    EXPECT_EQ(matched[0].second, e3);
+
+    // SymmetryBreaking distinguishes different tags on otherwise symmetric star edges.
+    EdgeId s0 = hg.create_edge({10, 14}, INVALID_ID, 0, 5);
+    EdgeId s1 = hg.create_edge({11, 14}, INVALID_ID, 0, 5);
+    EdgeId s2 = hg.create_edge({12, 14}, INVALID_ID, 0, 6);
+    EdgeId s3 = hg.create_edge({13, 14}, INVALID_ID, 0, 6);
+    StateId ss = hg.create_state({s0, s1, s2, s3});
+    const State& sts = hg.get_state(ss);
+    RewriteRule r_sym = make_rule(2)
+        .lhs({0, 4}, 5).lhs({1, 4}, 5).lhs({2, 4}, 6).lhs({3, 4}, 6)
+        .rhs({4, 0}, 5).rhs({4, 1}, 5).rhs({4, 2}, 6).rhs({4, 3}, 6)
+        .build();
+    size_t sym_off = 0, sym_on = 0;
+    find_matches(r_sym, 2, ss, sts.edges, AncestryCandidates{&hg, ss, &sts.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++sym_off; },
+                 nullptr, nullptr, SIZE_MAX, false, false);
+    find_matches(r_sym, 2, ss, sts.edges, AncestryCandidates{&hg, ss, &sts.edges},
+                 hg.edge_accessor(), get_sig,
+                 [&](uint16_t, const EdgeId*, uint8_t, const VariableBinding&, StateId) { ++sym_on; },
+                 nullptr, nullptr, SIZE_MAX, false, true);
+    EXPECT_EQ(sym_off, 4u);  // 2! * 2!
+    EXPECT_EQ(sym_on, 1u);
+}
+

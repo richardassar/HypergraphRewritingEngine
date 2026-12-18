@@ -98,6 +98,7 @@ struct Edge {
 
     EdgeId id;
     uint8_t arity;
+    uint16_t tag;            // Edge type tag (0 for untagged Wolfram rules; fits in existing padding)
     EventId creator_event;   // INVALID_ID for initial edges
     uint32_t step;
     VertexId* vertices;      // -> inline_vertices (arity<=INLINE_ARITY) or arena array
@@ -106,7 +107,7 @@ struct Edge {
     // src supplies the arity vertex ids. spill is arena storage used only when arity
     // exceeds INLINE_ARITY; for inline edges it is ignored and may be nullptr.
     Edge(EdgeId id_, const VertexId* src, uint8_t arity_, VertexId* spill,
-         EventId creator, uint32_t step_);
+         EventId creator, uint32_t step_, uint16_t tag_ = 0);
 
     // Default constructor for array allocation
     Edge();

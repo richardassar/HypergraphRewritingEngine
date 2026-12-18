@@ -21,6 +21,7 @@
 //      checking lt_mask and any subset of Aut(R) never rejects the unique canonical representative.
 
 #include <cstdint>
+#include <type_traits>
 #include "hgcommon/core.hpp"
 
 namespace HG_NAMESPACE {
@@ -44,6 +45,17 @@ struct DirectedSymInfo {
 
 namespace detail {
 
+template <typename EdgeT, typename = void>
+struct has_tag_member : std::false_type {};
+template <typename EdgeT>
+struct has_tag_member<EdgeT, std::void_t<decltype(std::declval<const EdgeT&>().tag)>> : std::true_type {};
+
+template <typename EdgeT>
+inline uint16_t edge_tag_of(const EdgeT& e) {
+    if constexpr (has_tag_member<EdgeT>::value) return static_cast<uint16_t>(e.tag);
+    else return 0u;
+}
+
 template <typename EdgeT>
 inline bool rhs_matches_under_perm(const EdgeT* rhs, uint8_t num_rhs, const uint8_t* var_map,
                                    uint32_t lhs_var_mask, const uint8_t* fresh_vars,
@@ -55,7 +67,9 @@ inline bool rhs_matches_under_perm(const EdgeT* rhs, uint8_t num_rhs, const uint
         for (uint8_t i = 0; i < num_rhs; ++i) {
             bool found = false;
             for (uint8_t j = 0; j < num_rhs; ++j) {
-                if (used[j] || rhs[i].arity != rhs[j].arity) continue;
+                if (used[j] || rhs[i].arity != rhs[j].arity ||
+                    edge_tag_of(rhs[i]) != edge_tag_of(rhs[j]))
+                    continue;
                 bool eq = true;
                 for (uint8_t k = 0; k < rhs[i].arity; ++k) {
                     if (full_map[rhs[i].vars[k]] != rhs[j].vars[k]) {
@@ -113,7 +127,8 @@ inline bool is_directed_rule_aut(const EdgeT* lhs, uint8_t num_lhs, const EdgeT*
     }
     for (uint8_t i = 0; i < num_lhs; ++i) {
         const uint8_t j = pos[i];
-        if (lhs[i].arity != lhs[j].arity) return false;
+        if (lhs[i].arity != lhs[j].arity || edge_tag_of(lhs[i]) != edge_tag_of(lhs[j]))
+            return false;
         for (uint8_t k = 0; k < lhs[i].arity; ++k) {
             const uint8_t u = lhs[i].vars[k];
             const uint8_t v = lhs[j].vars[k];

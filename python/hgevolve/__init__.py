@@ -40,8 +40,9 @@ def build_stamp():
 def _job(rules, initial, steps, data, options):
     if isinstance(steps, bool) or int(steps) != steps or steps < 0:
         raise ValueError(f"steps must be a non-negative integer, got {steps!r}")
-    return {"InitialStates": initial_states(initial, options.get("random_seed")),
-            "Rules": rules_association(rules),
+    edge_tags = bool(options.get("edge_tags", False))
+    return {"InitialStates": initial_states(initial, options.get("random_seed"), edge_tags=edge_tags),
+            "Rules": rules_association(rules, edge_tags=edge_tags),
             "Steps": int(steps), "Options": job_options(options, data)}
 
 

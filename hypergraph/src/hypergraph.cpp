@@ -57,10 +57,11 @@ EdgeId Hypergraph::create_edge(
     const VertexId* vertices,
     size_t requested_arity,
     EventId creator_event,
-    uint32_t step
+    uint32_t step,
+    uint16_t tag
 ) {
     check_edge_arity(requested_arity);
-    return create_edge_at(counters_.alloc_edge(), vertices, requested_arity, creator_event, step);
+    return create_edge_at(counters_.alloc_edge(), vertices, requested_arity, creator_event, step, tag);
 }
 
 void Hypergraph::alloc_edges_and_vertices(uint32_t num_edges, uint32_t num_vertices,
@@ -73,7 +74,8 @@ EdgeId Hypergraph::create_edge_at(
     const VertexId* vertices,
     size_t requested_arity,
     EventId creator_event,
-    uint32_t step
+    uint32_t step,
+    uint16_t tag
 ) {
     check_edge_arity(requested_arity);
     const uint8_t arity = static_cast<uint8_t>(requested_arity);
@@ -86,13 +88,13 @@ EdgeId Hypergraph::create_edge_at(
                           : nullptr;
 
     // Directly construct edge at slot eid using emplace_at
-    edges_.emplace_at(eid, arena_, eid, vertices, arity, spill, creator_event, step);
+    edges_.emplace_at(eid, arena_, eid, vertices, arity, spill, creator_event, step, tag);
 
     // CRITICAL: Release fence to ensure vertex data and edge struct are visible
     std::atomic_thread_fence(std::memory_order_release);
 
     // Compute and cache edge signature (immutable after creation)
-    edge_signatures_.emplace_at(eid, arena_, EdgeSignature::from_edge(vertices, arity));
+    edge_signatures_.emplace_at(eid, arena_, EdgeSignature::from_edge(vertices, arity, tag));
 
 
     return eid;
@@ -100,7 +102,8 @@ EdgeId Hypergraph::create_edge_at(
 
 EdgeId Hypergraph::create_edge(std::initializer_list<VertexId> vertices,
                                EventId creator_event,
-                               uint32_t step) {
+                               uint32_t step,
+                               uint16_t tag) {
     // Fail loudly on over-arity rather than silently dropping vertices past
     // MAX_ARITY. The pointer/arity overload does the same check.
     if (vertices.size() > MAX_ARITY) {
@@ -111,7 +114,7 @@ EdgeId Hypergraph::create_edge(std::initializer_list<VertexId> vertices,
     for (VertexId v : vertices) {
         verts[arity++] = v;
     }
-    return create_edge(verts, arity, creator_event, step);
+    return create_edge(verts, arity, creator_event, step, tag);
 }
 
 // =============================================================================
@@ -599,11 +602,14 @@ struct HostContentCursor {
     const SegmentedArray<Edge>& edges;
     const SVec<EdgeId>& ids;
     uint32_t at = 0;
+    uint16_t cur_tag = 0;
+    uint16_t edge_tag() const { return cur_tag; }
     bool next(uint32_t& arity, const uint32_t*& vertices) {
         if (at >= ids.size()) return false;
         const Edge& e = edges[ids[at++]];
         arity = e.arity;
         vertices = e.vertices;
+        cur_tag = e.tag;
         return true;
     }
 };
@@ -1373,7 +1379,7 @@ uint64_t Hypergraph::compute_content_ordered_hash(const SparseBitset& edges) con
     hgcommon::ContentHasher ch(static_cast<uint32_t>(edges.count()));
     edges.for_each([&](EdgeId eid) {
         const Edge& e = edges_[eid];
-        ch.edge_begin(e.arity);
+        ch.edge_begin(e.arity, e.tag);
         const bool flip = hgcommon::undirected_content_flip(undirected_, e.arity, e.vertices);
         for (uint8_t i = 0; i < e.arity; ++i)
             ch.vertex(static_cast<uint64_t>(e.vertices[flip ? 1 - i : i]));
@@ -1499,12 +1505,15 @@ struct HostEdgeCursor {
     const SegmentedArray<Edge>& edges;
     const SVec<EdgeId>& ids;
     uint32_t at = 0;
+    uint16_t cur_tag = 0;
+    uint16_t edge_tag() const { return cur_tag; }
     bool next(EdgeId& id, uint32_t& arity, const uint32_t*& vertices) {
         if (at >= ids.size()) return false;
         id = ids[at++];
         const Edge& e = edges[id];
         arity = e.arity;
         vertices = e.vertices;
+        cur_tag = e.tag;
         return true;
     }
 };

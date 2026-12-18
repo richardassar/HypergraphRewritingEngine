@@ -36,15 +36,16 @@ using hgcommon::MAX_PATTERN_EDGES;
 struct PatternEdge {
     uint8_t vars[MAX_ARITY];  // Variable index at each position
     uint8_t arity;
+    uint16_t tag;             // Edge type tag (0 for untagged Wolfram rules)
 
     // Default constructor - empty edge
     PatternEdge();
 
     // Construct from variable indices
-    PatternEdge(std::initializer_list<uint8_t> var_list);
+    PatternEdge(std::initializer_list<uint8_t> var_list, uint16_t tag_ = 0);
 
     // Construct from array
-    PatternEdge(const uint8_t* var_array, uint8_t n);
+    PatternEdge(const uint8_t* var_array, uint8_t n, uint16_t tag_ = 0);
 
     // Get variable at position
     uint8_t var_at(uint8_t pos) const;
@@ -154,11 +155,11 @@ public:
     explicit RuleBuilder(uint16_t index);
 
     // Add LHS edge (initializer list)
-    RuleBuilder& lhs(std::initializer_list<uint8_t> vars);
+    RuleBuilder& lhs(std::initializer_list<uint8_t> vars, uint16_t tag = 0);
 
     // Add LHS edge (vector - for dynamic construction)
     template<typename T>
-    RuleBuilder& lhs(const std::vector<T>& vars) {
+    RuleBuilder& lhs(const std::vector<T>& vars, uint16_t tag = 0) {
         if (rule_.num_lhs_edges >= MAX_PATTERN_EDGES) {
             throw std::length_error("RuleBuilder::lhs: exceeds MAX_PATTERN_EDGES");
         }
@@ -178,6 +179,7 @@ public:
         }
         PatternEdge edge;
         edge.arity = static_cast<uint8_t>(vars.size());
+        edge.tag = tag;
         for (uint8_t i = 0; i < edge.arity; ++i) {
             edge.vars[i] = static_cast<uint8_t>(vars[i]);
         }
@@ -186,11 +188,11 @@ public:
     }
 
     // Add RHS edge (initializer list)
-    RuleBuilder& rhs(std::initializer_list<uint8_t> vars);
+    RuleBuilder& rhs(std::initializer_list<uint8_t> vars, uint16_t tag = 0);
 
     // Add RHS edge (vector - for dynamic construction)
     template<typename T>
-    RuleBuilder& rhs(const std::vector<T>& vars) {
+    RuleBuilder& rhs(const std::vector<T>& vars, uint16_t tag = 0) {
         if (rule_.num_rhs_edges >= MAX_PATTERN_EDGES) {
             throw std::length_error("RuleBuilder::rhs: exceeds MAX_PATTERN_EDGES");
         }
@@ -210,6 +212,7 @@ public:
         }
         PatternEdge edge;
         edge.arity = static_cast<uint8_t>(vars.size());
+        edge.tag = tag;
         for (uint8_t i = 0; i < edge.arity; ++i) {
             edge.vars[i] = static_cast<uint8_t>(vars[i]);
         }

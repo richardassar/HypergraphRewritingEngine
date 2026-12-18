@@ -83,6 +83,7 @@ Every array is a read-only NumPy view of the reply the engine built; nothing is 
 | `undirected_edges` | `"UndirectedEdges"` | bool |
 | `injective_vertices` | `"InjectiveVertices"` | bool |
 | `symmetry_breaking` | `"SymmetryBreaking"` | bool |
+| `edge_tags` | `"EdgeTags"` | bool |
 | `generational` | `"Generational"` | bool |
 | `event_ordering_function` | `"EventOrderingFunction"` | `None`, `"Automatic"`, an ordering name or a list of them |
 | `max_successor_states_per_parent` | `"MaxSuccessorStatesPerParent"` | int, 0 is no cap |

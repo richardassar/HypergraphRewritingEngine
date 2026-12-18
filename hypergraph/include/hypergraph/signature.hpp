@@ -36,16 +36,17 @@ struct EdgeSignature {
     // indeterminate ones every copy reads.
     // Both initialisers are zero, and zero_value_init_v says so below.
     uint8_t arity = 0;
+    uint16_t tag = 0;
     uint8_t pattern[MAX_ARITY] = {};  // Vertex repetition pattern
 
     // Compute signature from edge vertices
-    static EdgeSignature from_edge(const VertexId* vertices, uint8_t arity);
+    static EdgeSignature from_edge(const VertexId* vertices, uint8_t arity, uint16_t tag = 0);
 
     // Compute signature from pattern variable indices
     // Pattern edge stores variable indices directly, so we compute signature
     // from the variable repetition pattern
     // Body in signature.cpp: runs once per rule at registration, never per state.
-    static EdgeSignature from_pattern(const uint8_t* vars, uint8_t arity);
+    static EdgeSignature from_pattern(const uint8_t* vars, uint8_t arity, uint16_t tag = 0);
 
     // Compute hash for signature (for use in ConcurrentMap)
     uint64_t hash() const;

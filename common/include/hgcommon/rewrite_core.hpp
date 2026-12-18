@@ -33,6 +33,7 @@
 // device's array is initialised to it -- so neither representation had to change.
 
 #include <cstdint>
+#include <type_traits>
 #include "hgcommon/core.hpp"
 #include "hgcommon/portable_intrinsics.hpp"
 
@@ -112,6 +113,18 @@ HG_HD inline bool resolve_rhs_vertices(
 //   Rhs:    .vars (uint8_t per position), .arity
 // `binding` is indexed by variable, INVALID_ID where unbound. `ok` turns false when an RHS edge
 // names a variable that is neither bound nor new, as resolve_rhs_vertices reports.
+namespace detail {
+template <class T, typename = void>
+struct has_cursor_tag_fn : std::false_type {};
+template <class T>
+struct has_cursor_tag_fn<T, std::void_t<decltype(std::declval<const T&>().edge_tag())>> : std::true_type {};
+
+template <class T, typename = void>
+struct has_rhs_tag_field : std::false_type {};
+template <class T>
+struct has_rhs_tag_field<T, std::void_t<decltype(std::declval<const T&>().tag)>> : std::true_type {};
+}  // namespace detail
+
 template <class Parent, class Rhs>
 struct SuccessorCursor {
     Parent parent;
@@ -123,6 +136,7 @@ struct SuccessorCursor {
     VertexId fresh[MAX_VARS];
     VertexId out[MAX_ARITY];
     uint32_t r = 0;
+    uint16_t cur_tag = 0;
     bool ok = true;
 
     HG_HD SuccessorCursor(const Parent& p, const EdgeId* c, uint32_t nc, const Rhs* rh,
@@ -133,12 +147,18 @@ struct SuccessorCursor {
         assign_fresh_consecutive(new_var_mask, first_fresh, fresh);
     }
 
+    HG_HD uint16_t edge_tag() const { return cur_tag; }
+
     HG_HD bool next(uint32_t& arity, const uint32_t*& vertices) {
         EdgeId id = INVALID_ID;
         while (parent.next(id, arity, vertices)) {
             bool gone = false;
             for (uint32_t i = 0; i < num_consumed && !gone; ++i) gone = consumed[i] == id;
-            if (!gone) return true;
+            if (!gone) {
+                if constexpr (detail::has_cursor_tag_fn<Parent>::value) cur_tag = parent.edge_tag();
+                else cur_tag = 0u;
+                return true;
+            }
         }
         if (r >= num_rhs || !ok) return false;
         const Rhs& e = rhs[r++];
@@ -148,6 +168,8 @@ struct SuccessorCursor {
         }
         arity = e.arity;
         vertices = out;
+        if constexpr (detail::has_rhs_tag_field<Rhs>::value) cur_tag = static_cast<uint16_t>(e.tag);
+        else cur_tag = 0u;
         return true;
     }
 };

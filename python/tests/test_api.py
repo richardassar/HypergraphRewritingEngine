@@ -248,3 +248,44 @@ def test_injective_vertices_and_symmetry_breaking():
     m_on = hg.evolve([rule4], k44, 2, canonicalize_states="Full", symmetry_breaking=True)
     assert m_off.num_states == m_on.num_states == 3
     assert m_off.num_events == 7008 and m_on.num_events == 16
+
+
+def test_edge_tags_dispatch_and_roundtrip():
+    """EdgeTags keeps leading uint16 tags inline on Edge, dispatches rules by tag, preserves
+    tags across Automatic deduplication and GlobalEdges/States replies, and refuses Full."""
+    # Tagged 2-port flip rules: tags 10 and 20 flip into tags 11 and 21 respectively.
+    rules = [
+        ([[10, 1, 2], [20, 3, 2]], [[11, 2, 1], [21, 2, 3]]),
+        ([[11, 1, 2], [21, 3, 2]], [[10, 2, 1], [20, 2, 3]]),
+        # Distractor rules on unrelated tags should never fire
+        ([[99, 1, 2], [98, 3, 2]], [[97, 2, 1], [96, 2, 3]]),
+    ]
+    init = [[10, 1, 2], [20, 3, 2]]
+    r = hg.evolve(rules, init, 1, edge_tags=True,
+                  data=["states", "events", "global_edges", "num_states", "num_events"])
+    assert r.num_events == 1
+    assert r.num_states == 2
+    final_edges = sorted(v.tolist() for _, v in r.states.edges[-1])
+    assert final_edges == [[11, 1, 0], [21, 1, 2]]
+    global_edges = [v.tolist() for v in r.global_edges.vertices]
+    assert [10, 0, 1] in global_edges and [11, 1, 0] in global_edges
+
+    # Multi-step single-history ordering with Session remembers edge_tags across Step/Query
+    with hg.Session(rules, init, edge_tags=True, event_ordering_function="Automatic") as s:
+        r1 = s.step(1)
+        r2 = s.step(1)
+        assert sorted(v.tolist() for _, v in r1.states.edges[-1]) == [[11, 1, 0], [21, 1, 2]]
+        # No sink left on 2-edge open chain after step 1 -> step 2 produces no new events
+        assert r2.num_events == 1
+
+    # Automatic content deduplication distinguishes identical vertices with different tags
+    r_auto = hg.evolve(
+        [([[1, 0, 1]], [[2, 0, 1]]), ([[1, 0, 1]], [[3, 0, 1]])],
+        [[1, 0, 1]], 1, edge_tags=True, canonicalize_states="Automatic",
+    )
+    assert r_auto.num_states == 3  # initial (tag 1) + two distinct children (tag 2 vs tag 3)
+
+    # EdgeTags + Full canonicalization is explicitly refused
+    with pytest.raises(hg.EngineError):
+        hg.evolve([([[1, 0, 1]], [[2, 0, 1]])], [[1, 0, 1]], 1, edge_tags=True,
+                  canonicalize_states="Full")

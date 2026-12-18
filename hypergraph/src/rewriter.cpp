@@ -104,7 +104,7 @@ RewriteResult Rewriter::apply(
             return result;
         }
         EdgeId eid = hg_->create_edge_at(first_edge + i, vertices, rhs_edge.arity, event_id,
-                                         output_step);
+                                         output_step, rhs_edge.tag);
         result.produced_edges[result.num_produced++] = eid;
         new_edges.set(eid, hg_->arena());
     }
@@ -264,7 +264,8 @@ GenerationResult Rewriter::apply_generation(StateId input_state, const Generatio
                                                 vertices))
                 return result;
             const EdgeId eid = hg_->create_edge_at(first_edge + edge_at, vertices,
-                                                   rule.rhs[i].arity, events[m], output_step);
+                                                   rule.rhs[i].arity, events[m], output_step,
+                                                   rule.rhs[i].tag);
             produced[edge_at++] = eid;
             new_edges.set(eid, hg_->arena());
         }

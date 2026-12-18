@@ -566,6 +566,7 @@ public:
     bool undirected_{false};
     bool injective_vertices_{false};
     bool symmetry_breaking_{false};
+    bool edge_tags_{false};
     bool rules_expanded_{false};
     // order_rule_key of every table entry, for the held sets of "EventOrderingFunction".
     std::vector<uint32_t> order_rule_keys_;
@@ -1221,6 +1222,10 @@ public:
     // automorphism orbit (hgcommon/directed_sym_core.hpp).
     void set_symmetry_breaking(bool on) { symmetry_breaking_ = on; }
     bool symmetry_breaking() const { return symmetry_breaking_; }
+
+    // "EdgeTags": when enabled, initial edge lists carry a leading uint16 tag [tag, v0, v1, ...].
+    void set_edge_tags(bool on) { edge_tags_ = on; }
+    bool edge_tags() const { return edge_tags_; }
     // The rule table the run matches and rewrites with (rules_).
     const std::vector<RewriteRule>& rule_table() const { return rules_; }
 

@@ -83,6 +83,23 @@ HG_HD inline bool ctx_early_sym_ok(const Ctx& ctx, uint8_t p, EdgeIdT cid, const
     else return true;
 }
 
+template <typename Ctx, typename CandT, typename = void>
+struct has_tag_match : std::false_type {};
+
+template <typename Ctx, typename CandT>
+struct has_tag_match<
+    Ctx, CandT,
+    std::void_t<decltype(std::declval<const Ctx&>().edge_tag(std::declval<const CandT&>())),
+                decltype(std::declval<const Ctx&>().pattern_tag(uint8_t{}))>> : std::true_type {};
+
+template <typename Ctx, typename CandT>
+HG_HD inline bool ctx_tag_matches(const Ctx& ctx, const CandT& cand, uint8_t p) {
+    if constexpr (has_tag_match<Ctx, CandT>::value)
+        return ctx.edge_tag(cand) == ctx.pattern_tag(p);
+    else
+        return true;
+}
+
 }  // namespace detail
 
 // Per-thread join state. Templated on the bounds so host and device can size it from their own
@@ -261,6 +278,7 @@ HG_HD void join_dfs(const Ctx& ctx, St& st, Emit&& emit) {
             const auto cid = ctx.candidate_id(cand);
             if (!ctx.usable(cid)) continue;
             if (st.already_taken(cid)) continue;      // edge-injective
+            if (!detail::ctx_tag_matches(ctx, cand, p)) continue;
             if (!detail::ctx_early_sym_ok(ctx, p, cid, st)) continue;
             if (undirected) {
                 const uint8_t omask = edge_orientation_mask(
@@ -316,6 +334,7 @@ HG_HD bool join_seed(const Ctx& ctx, St& st, EdgeIdT anchor, uint8_t at_pattern,
     if (!ctx.usable(anchor)) return false;
 
     const auto cand = ctx.candidate_of(anchor);
+    if (!detail::ctx_tag_matches(ctx, cand, at_pattern)) return false;
     const uint8_t omask =
         edge_orientation_mask(ctx.undirected(), ctx.edge_vertices(cand), ctx.edge_arity(cand),
                               ctx.pattern_vars(at_pattern), ctx.pattern_arity(at_pattern),

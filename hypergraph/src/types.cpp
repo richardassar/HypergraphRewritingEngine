@@ -44,9 +44,10 @@ uint8_t VariableBinding::count() const {
 // =============================================================================
 
 Edge::Edge(EdgeId id_, const VertexId* src, uint8_t arity_, VertexId* spill,
-           EventId creator, uint32_t step_)
+           EventId creator, uint32_t step_, uint16_t tag_)
     : id(id_)
     , arity(arity_)
+    , tag(tag_)
     , creator_event(creator)
     , step(step_)
 {
@@ -58,6 +59,7 @@ Edge::Edge(EdgeId id_, const VertexId* src, uint8_t arity_, VertexId* spill,
 Edge::Edge()
     : id(INVALID_ID)
     , arity(0)
+    , tag(0)
     , creator_event(INVALID_ID)
     , step(0)
     , vertices(nullptr)
@@ -66,6 +68,7 @@ Edge::Edge()
 Edge::Edge(const Edge& o)
     : id(o.id)
     , arity(o.arity)
+    , tag(o.tag)
     , creator_event(o.creator_event)
     , step(o.step)
 {
@@ -75,6 +78,7 @@ Edge::Edge(const Edge& o)
 Edge& Edge::operator=(const Edge& o) {
     id = o.id;
     arity = o.arity;
+    tag = o.tag;
     creator_event = o.creator_event;
     step = o.step;
     copy_vertices_from(o);
